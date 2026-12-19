@@ -210,6 +210,15 @@ impl Hyalo {
             return Err("a dialog is minimized with the window it belongs to".into());
         }
         let ws = m.workspace;
+        let output = self.wm.workspaces.get(&ws).map(|w| w.output.clone()).unwrap_or_default();
+        // Minimized mid-drag (by keyboard, or its own button): the drag ends, or the
+        // hidden window is mapped back and follows the pointer, and letting go focuses
+        // and unminimizes it — undoing the minimize (wm/grabs.rs).
+        if let Some(g) = self.wm.grab
+            && self.wm.get(g.id).is_some_and(|g| self.wm.within(g, id))
+        {
+            self.cancel_grab();
+        }
         self.wm.minimize_counter += 1;
         let order = self.wm.minimize_counter;
         if let Some(w) = self.wm.workspaces.get_mut(&ws) {
@@ -228,6 +237,7 @@ impl Hyalo {
         }
         self.arrange_workspace(ws);
         self.sync_space();
+        self.refresh_pointer_focus_on(&output);
         Ok(())
     }
 
@@ -237,12 +247,25 @@ impl Hyalo {
     pub fn unminimize(&mut self, id: WindowId) {
         let Some(root) = self.wm.get(id).and_then(|m| self.wm.minimized_root(m)) else { return };
         let Some(m) = self.wm.get(root) else { return };
-        let (ws, floating, full) = (m.workspace, m.floating, m.fullscreen);
+        let (ws, floating) = (m.workspace, m.floating);
+        let output_name = self.wm.workspaces.get(&ws).map(|w| w.output.clone()).unwrap_or_default();
         self.wm.get_mut(root).unwrap().minimized = None;
-        if !floating && full == super::Fullscreen::None
-            && let Some(output) = self.wm.workspaces.get(&ws).and_then(|w| self.output_named(&w.output))
-        {
-            let area = super::inset(self.work_area(&output), self.config.layout.gaps_out);
+        if !floating {
+            // Back into its layout whatever its fullscreen state: a tiled window that was
+            // fullscreen or maximized when minimized keeps its tile under that state, as
+            // it did before minimizing (`set_fullscreen` never takes it out). Left out,
+            // exiting fullscreen afterwards stranded it floating=false in no layout —
+            // stale box, neighbours never reflowing, until floated by hand. With no
+            // output to measure against it joins at a nominal area for the same reason.
+            // A tile is never pinned (wm/mod.rs `show_workspace`).
+            self.wm.get_mut(root).unwrap().pinned = false;
+            let area = self
+                .wm
+                .workspaces
+                .get(&ws)
+                .and_then(|w| self.output_named(&w.output))
+                .map(|output| super::inset(self.work_area(&output), self.config.layout.gaps_out))
+                .unwrap_or_default();
             let near = self.wm.last_focused_on(ws).filter(|n| *n != root);
             if let Some(w) = self.wm.workspaces.get_mut(&ws) {
                 w.layout.insert(root, area, near, None);
@@ -253,6 +276,7 @@ impl Hyalo {
         self.wm.dirty_workspaces = true;
         self.arrange_workspace(ws);
         self.sync_space();
+        self.refresh_pointer_focus_on(&output_name);
     }
 
     /// The window's place in a dock, global logical px: the dock on its own output first.

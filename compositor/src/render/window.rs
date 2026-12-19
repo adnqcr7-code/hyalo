@@ -229,6 +229,9 @@ pub struct RoundedElement<R: smithay::backend::renderer::Renderer> {
     ink: Inked,
     /// Its surface, when it has ink coverage (the ink's memo lives there).
     surface: Option<WlSurface>,
+    /// Where it may draw, output pixels: its surface's drawn region
+    /// (render/drawn.rs), when it declared one as well as ink coverage (S8).
+    region: Option<Vec<Rectangle<i32, Physical>>>,
 }
 
 /// What a surface's ink coverage draws this frame: its rectangles (surface-local logical) with
@@ -238,6 +241,12 @@ pub struct Inked {
     coverage: Vec<([f64; 4], [f32; 4])>,
     /// Ours: it moves when the surface's own commit or the ink does (`InkMemo`).
     commit: Option<CommitCounter>,
+    /// The element's id while it is inked: its own, never the surface's. The
+    /// ink's commit and the surface's are two counters that can hold the same
+    /// number; under one id, ink arriving (or leaving) at that number would
+    /// look unchanged to the tracker and the old colour would stay (S10).
+    /// A different id is a different element: it repaints whole.
+    id: Option<Id>,
 }
 
 /// The most coverage rectangles one surface's ink is drawn in (the shader's `ink`, two per mat4).
@@ -252,6 +261,27 @@ struct InkMemo(RefCell<InkHistory>);
 struct InkHistory {
     ours: CommitCounter,
     stood_for: Vec<(CommitCounter, CommitCounter, String)>,
+    /// The inked element's id (`Inked::id`), made on first ink.
+    id: Option<Id>,
+}
+
+impl InkHistory {
+    /// The id and commit for the surface at `inner` drawn with ink `key`: a
+    /// pair seen before keeps its commit — the same ink on two outputs at
+    /// two moments of its easing alternates without churning either
+    /// tracker — and a new pair gets a commit no pair has had.
+    fn identity(&mut self, inner: CommitCounter, key: &str) -> (Id, CommitCounter) {
+        let id = self.id.get_or_insert_with(Id::new).clone();
+        if let Some((ours, _, _)) = self.stood_for.iter().find(|(_, i, k)| *i == inner && k == key) {
+            return (id, *ours);
+        }
+        self.ours.increment();
+        self.stood_for.push((self.ours, inner, key.to_string()));
+        if self.stood_for.len() > 32 {
+            self.stood_for.remove(0);
+        }
+        (id, self.ours)
+    }
 }
 
 /// The ink coverage of `surface` as it shows at `when` (veltrix-material-v1 `add_ink_coverage`):
@@ -273,20 +303,10 @@ fn ink_coverage(surface: &WlSurface, inner: CommitCounter, when: std::time::Inst
         return Inked::default();
     }
     let key = format!("{coverage:?}");
-    let commit = with_states(surface, |states| {
-        let memo = states.data_map.get_or_insert(InkMemo::default);
-        let mut memo = memo.0.borrow_mut();
-        let InkHistory { ours, stood_for } = &mut *memo;
-        if stood_for.last().is_none_or(|(_, i, k)| *i != inner || *k != key) {
-            ours.increment();
-            stood_for.push((*ours, inner, key.clone()));
-            if stood_for.len() > 32 {
-                stood_for.remove(0);
-            }
-        }
-        *ours
+    let (id, commit) = with_states(surface, |states| {
+        states.data_map.get_or_insert(InkMemo::default).0.borrow_mut().identity(inner, &key)
     });
-    Inked { coverage, commit: Some(commit) }
+    Inked { coverage, commit: Some(commit), id: Some(id) }
 }
 
 impl Inked {
@@ -354,18 +374,39 @@ impl<R: smithay::backend::renderer::Renderer> std::fmt::Debug for RoundedElement
 
 impl<R: HyaloRenderer> RoundedElement<R> {
     /// The squares in the box's corners the curve cuts (`veltrix_corner::reach`, past the radius),
-    /// output pixels, whole pixels grown outward: what is no longer opaque.
+    /// output pixels: what is no longer opaque. Grown outward to whole pixels
+    /// and a pixel past the reach — the shader fades over the pixel whose
+    /// centre is within half a pixel of the curve, and at a fractional scale
+    /// the box's edge falls inside a pixel: rounding either to nearest
+    /// claimed that pixel opaque and what lies behind it was not drawn (S9).
     fn corners(&self) -> [Rectangle<i32, Physical>; 4] {
-        let r = veltrix_corner::reach(self.geo.size.w, self.geo.size.h, self.radius).ceil() as i32;
-        let g = self.geo.to_i32_round::<i32>();
-        let (x0, y0, x1, y1) = (g.loc.x, g.loc.y, g.loc.x + g.size.w - r, g.loc.y + g.size.h - r);
-        [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| Rectangle::new((x, y).into(), (r, r).into()))
+        corner_squares(self.geo, self.radius)
     }
+}
+
+
+/// The corner squares of `geo` (output px) cut by a corner of `radius`: see
+/// `RoundedElement::corners` for why they only ever grow.
+fn corner_squares(geo: Rectangle<f64, Physical>, radius: f64) -> [Rectangle<i32, Physical>; 4] {
+    let r = veltrix_corner::reach(geo.size.w, geo.size.h, radius).ceil() as i32 + 1;
+    let (x0, y0) = (geo.loc.x.floor() as i32, geo.loc.y.floor() as i32);
+    let (x1, y1) = ((geo.loc.x + geo.size.w).ceil() as i32 - r, (geo.loc.y + geo.size.h).ceil() as i32 - r);
+    [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| Rectangle::new((x, y).into(), (r, r).into()))
+}
+
+/// `clip` (output px) shrunk inward to whole pixels: the shader discards
+/// outside the exact clip, so a pixel it only partly covers must not be
+/// claimed opaque (S9). None where nothing whole is left.
+fn clip_inward(clip: Rectangle<f64, Physical>) -> Option<Rectangle<i32, Physical>> {
+    let (x0, y0) = (clip.loc.x.ceil() as i32, clip.loc.y.ceil() as i32);
+    let (x1, y1) = ((clip.loc.x + clip.size.w).floor() as i32, (clip.loc.y + clip.size.h).floor() as i32);
+    (x1 > x0 && y1 > y0).then(|| Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()))
 }
 
 impl<R: HyaloRenderer> Element for RoundedElement<R> {
     fn id(&self) -> &Id {
-        self.inner.id()
+        // Inked, its own id; plain, the surface's (`Inked::id`, S10).
+        self.ink.id.as_ref().unwrap_or_else(|| self.inner.id())
     }
     fn current_commit(&self) -> CommitCounter {
         self.ink.commit.unwrap_or_else(|| self.inner.current_commit())
@@ -383,27 +424,42 @@ impl<R: HyaloRenderer> Element for RoundedElement<R> {
         self.inner.geometry(scale)
     }
     fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
-        self.ink.damage_since(&self.inner, self.surface.as_ref(), scale, commit)
+        let damage = self.ink.damage_since(&self.inner, self.surface.as_ref(), scale, commit);
+        match &self.region {
+            // Only what changed inside the drawn region is ever drawn (S8).
+            Some(region) => {
+                let region = super::drawn::local(region, self.geometry(scale));
+                DamageSet::from_slice(&super::drawn::cut(&damage, &region))
+            }
+            None => damage,
+        }
     }
     /// The surface's own, without the cut corners and inside the clip: what lies behind them
     /// must still be drawn.
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
         let at = self.inner.geometry(scale).loc;
         let corners = self.corners().map(|c| Rectangle::new(c.loc - at, c.size));
-        let clip = self.clip.map(|c| {
-            let c = c.to_i32_up::<i32>();
-            Rectangle::new(c.loc - at, c.size)
-        });
+        // Shrunk inward, never grown: see `clip_inward` (S9). A clip with no
+        // whole pixel in it claims nothing opaque.
+        let clip = self.clip.map(|c| clip_inward(c).map(|c| Rectangle::new(c.loc - at, c.size)));
         let regions: Vec<Rectangle<i32, Physical>> = self
             .inner
             .opaque_regions(scale)
             .iter()
             .filter_map(|r| match clip {
-                Some(c) => r.intersection(c),
+                Some(Some(c)) => r.intersection(c),
+                Some(None) => None,
                 None => Some(*r),
             })
             .collect();
-        Rectangle::subtract_rects_many(regions, corners).into_iter().collect()
+        let regions: Vec<Rectangle<i32, Physical>> = Rectangle::subtract_rects_many(regions, corners);
+        match &self.region {
+            Some(region) => {
+                let region = super::drawn::local(region, self.geometry(scale));
+                OpaqueRegions::from_slice(&super::drawn::cut(&regions, &region))
+            }
+            None => regions.into_iter().collect(),
+        }
     }
     fn alpha(&self) -> f32 {
         self.inner.alpha()
@@ -424,6 +480,18 @@ impl<R: HyaloRenderer> RenderElement<R> for RoundedElement<R> {
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
+        // Inside the drawn region only (S8), as `Clipped` draws.
+        let cut;
+        let damage = match &self.region {
+            Some(region) => {
+                cut = super::drawn::cut(damage, &super::drawn::local(region, dst));
+                if cut.is_empty() {
+                    return Ok(());
+                }
+                &cut
+            }
+            None => damage,
+        };
         {
             let gles = R::gles_frame(frame);
             let projection = *gles.projection();
@@ -502,12 +570,15 @@ pub(super) fn inked_surfaces(root: &WlSurface) -> Vec<(Id, WlSurface)> {
     out
 }
 
-/// A surface element drawn through the rounded shader for its ink alone: no corners, no clip.
+/// A surface element drawn through the rounded shader for its ink alone: no
+/// corners, no clip, and inside `region` where it declared a drawn region
+/// too (S8). Without the shader it is drawn plain, still inside the region.
 pub(super) fn inked_element<R: HyaloRenderer>(
     renderer: &mut R,
     inked: &[(Id, WlSurface)],
     inner: AtScale<WaylandSurfaceRenderElement<R>>,
     when: std::time::Instant,
+    region: Option<Vec<Rectangle<i32, Physical>>>,
 ) -> OutputElement<R> {
     let s = inked.iter().find(|(id, _)| id == inner.id()).map(|(_, s)| s.clone());
     match (s, rounded_program(renderer)) {
@@ -522,19 +593,27 @@ pub(super) fn inked_element<R: HyaloRenderer>(
                 clip: None,
                 ink,
                 surface: Some(s),
+                region,
             })
         }
-        _ => OutputElement::Scaled(inner),
+        _ => match region {
+            Some(region) => OutputElement::DrawnScaled(super::drawn::Clipped { inner, region }),
+            None => OutputElement::Scaled(inner),
+        },
     }
 }
 
-/// The backdrop's element id and what it was last drawn as, kept on the window's surface: the
-/// commit moves when the box or the numbers change, so the blur is captured again.
+/// The backdrop's element ids and commits for what it has drawn as, kept on
+/// the window's surface (render/memo.rs): a new variant is captured again,
+/// a variant drawn frame after frame is not.
 #[derive(Default)]
-struct BackdropState(RefCell<Option<(Id, CommitCounter, String)>>);
+struct BackdropState(RefCell<super::memo::Memo<String>>);
 
-/// Whether `surface` lets anything through inside `geo` (surface-local logical), beyond the
-/// corner squares the curve cuts: its opaque region leaves part of the box uncovered.
+/// Whether `surface` lets anything through inside `geo` (surface-local
+/// logical), beyond the corner squares the curve cuts: its opaque region
+/// leaves part of the box uncovered. `radius` is logical, like `geo`: a
+/// physical radius here made the corner squares a scale too big on HiDPI
+/// and a translucent window lost its backdrop blur (#31).
 pub fn translucent(surface: &WlSurface, geo: Rectangle<i32, Logical>, radius: f64) -> bool {
     let opaque: Vec<Rectangle<i32, Logical>> = with_states(surface, |states| {
         states
@@ -543,6 +622,11 @@ pub fn translucent(surface: &WlSurface, geo: Rectangle<i32, Logical>, radius: f6
             .and_then(|s| s.lock().unwrap().opaque_regions().map(|r| r.to_vec()))
             .unwrap_or_default()
     });
+    uncovered_beyond_corners(geo, &opaque, radius)
+}
+
+/// `translucent`'s test, on the opaque region alone.
+fn uncovered_beyond_corners(geo: Rectangle<i32, Logical>, opaque: &[Rectangle<i32, Logical>], radius: f64) -> bool {
     let r = veltrix_corner::reach(f64::from(geo.size.w), f64::from(geo.size.h), radius).ceil() as i32;
     let in_a_corner = |u: &Rectangle<i32, Logical>| {
         let (x0, y0, x1, y1) = (geo.loc.x, geo.loc.y, geo.loc.x + geo.size.w, geo.loc.y + geo.size.h);
@@ -552,7 +636,7 @@ pub fn translucent(surface: &WlSurface, geo: Rectangle<i32, Logical>, radius: f6
         let bottom = u.loc.y >= y1 - r;
         (left || right) && (top || bottom)
     };
-    Rectangle::subtract_rects_many([geo], opaque).iter().any(|u| u.size.w > 0 && u.size.h > 0 && !in_a_corner(u))
+    Rectangle::subtract_rects_many([geo], opaque.iter().copied()).iter().any(|u| u.size.w > 0 && u.size.h > 0 && !in_a_corner(u))
 }
 
 /// What one window looks like: whether it is rounded and blurred behind, and why not.
@@ -713,6 +797,7 @@ pub fn push<R: HyaloRenderer>(
                     clip,
                     ink,
                     surface: s,
+                    region: None,
                 })
             };
             match crate::protocols::layers::render_tree(renderer, &surface, location, scale, output_size, Kind::Unspecified, when) {
@@ -768,20 +853,21 @@ pub fn push<R: HyaloRenderer>(
         .then(|| super::decor::DecorElement::new(&surface, geo, if look.rounded { radius } else { 0.0 }, decor, fill, cfg, scale))
         .flatten();
     out.extend(decor.map(OutputElement::Decor));
-    let blur = look.backdrop.then(|| blur_of(&surface, window.geometry(), if look.rounded { radius } else { 0.0 }, look.follow_level, cfg)).flatten();
+    // `blur_of` asks after the opaque region in logical pixels, so the
+    // radius it is given is the logical one — `radius` above is physical
+    // (#31: at scale 2 the corner squares doubled and the blur was lost).
+    let blur = look
+        .backdrop
+        .then(|| blur_of(&surface, window.geometry(), if look.rounded { cfg.rounding } else { 0.0 }, look.follow_level, cfg))
+        .flatten();
     if let Some((size, passes)) = blur {
         let b = &cfg.backdrop;
         let radius = if look.rounded { radius } else { 0.0 };
-        let key = format!("{geo:?} {radius} {} {b:?} {size} {passes} {}", cfg.rounding_power, scale.x);
+        // The drawing without its place (render/memo.rs): the same backdrop
+        // on two outputs is one variant, at two scales two stable ones.
+        let key = format!("{:?} {radius} {} {b:?} {size} {passes} {}", geo.size, cfg.rounding_power, scale.x);
         let (id, commit) = with_states(&surface, |states| {
-            let state = states.data_map.get_or_insert(BackdropState::default);
-            let mut state = state.0.borrow_mut();
-            let entry = state.get_or_insert_with(|| (Id::new(), CommitCounter::default(), key.clone()));
-            if entry.2 != key {
-                entry.1.increment();
-                entry.2 = key;
-            }
-            (entry.0.clone(), entry.1)
+            states.data_map.get_or_insert(BackdropState::default).0.borrow_mut().id_commit(key)
         });
         let finish = glass_gl::Finish {
             contrast: b.contrast as f32,
@@ -815,5 +901,61 @@ mod tests {
         assert!((ox - 1920.0).abs() < 1e-3 && oy.abs() < 1e-3, "({ox}, {oy})");
         let (ox, oy) = apply(100.0, 1080.0 - 40.0);
         assert!((ox - 100.0).abs() < 1e-3 && (oy - 40.0).abs() < 1e-3, "({ox}, {oy})");
+    }
+
+    #[test]
+    fn translucency_is_judged_in_logical_pixels() {
+        // A 200×100 box, opaque but for a 30×10 strip at its top-left: past
+        // the corner a radius of 10 cuts (reach ≈ 15), so it lets the
+        // backdrop through and wants its blur.
+        let geo = Rectangle::<i32, Logical>::new((0, 0).into(), (200, 100).into());
+        let opaque = [
+            Rectangle::<i32, Logical>::new((30, 0).into(), (170, 100).into()),
+            Rectangle::<i32, Logical>::new((0, 10).into(), (30, 90).into()),
+        ];
+        assert!(uncovered_beyond_corners(geo, &opaque, 10.0));
+        // The physical radius at scale 2 — the bug (#31) — swallows the strip
+        // into the corner square and the blur is lost.
+        assert!(!uncovered_beyond_corners(geo, &opaque, 20.0));
+        // Fully opaque, and uncovered only in the corners: no blur wanted.
+        assert!(!uncovered_beyond_corners(geo, &[geo], 10.0));
+    }
+
+    #[test]
+    fn opaque_claims_only_grow_the_corners_and_shrink_the_clip() {
+        // A box at a fractional place, as a 1.25× scale leaves it.
+        let geo = Rectangle::<f64, Physical>::new((10.4, 20.6).into(), (100.3, 50.2).into());
+        let corners = corner_squares(geo, 10.0);
+        // Every corner square covers its corner of the box and the fade past
+        // the curve: it starts at or before the edge, never inside it.
+        assert!(corners[0].loc.x as f64 <= geo.loc.x && corners[0].loc.y as f64 <= geo.loc.y);
+        assert!((corners[3].loc.x + corners[3].size.w) as f64 >= geo.loc.x + geo.size.w);
+        assert!((corners[3].loc.y + corners[3].size.h) as f64 >= geo.loc.y + geo.size.h);
+        assert!(corners[0].size.w as f64 > veltrix_corner::reach(geo.size.w, geo.size.h, 10.0));
+        // The clip shrinks inward: no claimed pixel is one the shader cuts.
+        let clip = Rectangle::<f64, Physical>::new((10.4, 20.6).into(), (100.3, 50.2).into());
+        let inward = clip_inward(clip).unwrap();
+        assert_eq!(inward, Rectangle::new((11, 21).into(), (99, 49).into()));
+        assert!(clip_inward(Rectangle::new((0.4, 0.0).into(), (0.5, 10.0).into())).is_none());
+    }
+
+    #[test]
+    fn ink_has_an_id_of_its_own_and_a_commit_per_drawing() {
+        let mut history = InkHistory::default();
+        let mut inner = CommitCounter::default();
+        inner.increment();
+        // The surface's commit and the ink's first commit hold the same
+        // number: under the surface's id that would read as unchanged (S10).
+        let (id, commit) = history.identity(inner, "dark");
+        assert_eq!(commit, inner, "the counters do collide in value");
+        assert_ne!(id, Id::new(), "but the inked element is not the surface's element");
+        // The same drawing again: stable. Another ink: a new commit, same id.
+        assert_eq!(history.identity(inner, "dark"), (id.clone(), commit));
+        let (id2, commit2) = history.identity(inner, "light");
+        assert_eq!(id2, id);
+        assert_ne!(commit2, commit);
+        // Alternating (two outputs, two moments of the easing): each stable.
+        assert_eq!(history.identity(inner, "dark"), (id.clone(), commit));
+        assert_eq!(history.identity(inner, "light"), (id, commit2));
     }
 }

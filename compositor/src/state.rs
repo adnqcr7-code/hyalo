@@ -47,9 +47,26 @@ pub struct Hyalo {
 
     pub backend: Backend,
     pub config: Config,
-    /// The config layers' modification times as of the last (re)load: the watcher reloads when
-    /// they differ, and a reload Hyalo did itself (`settings`) does not happen twice.
-    pub config_stamps: Vec<Option<std::time::SystemTime>>,
+    /// Explicit per-output choices per config layer (config.rs): the display
+    /// resolver's input, kept apart from the merged config so provenance —
+    /// and therefore what auto may fill — is never lost.
+    pub display_choices: crate::config::DisplayChoices,
+    /// The output settings actually in force, resolved from profile +
+    /// choices + auto. Runtime state only: never written to a config file,
+    /// so an auto value cannot masquerade as a user choice.
+    pub resolved_outputs: std::collections::BTreeMap<String, crate::config::OutputConfig>,
+    /// The config layers' (modification time, length) as of the last GOOD (re)load: the
+    /// watcher reloads when they differ, and a reload Hyalo did itself (`settings`) does
+    /// not happen twice. A failed load leaves these alone, so fixing the file retries
+    /// (config.rs `reload`); the length catches a same-tick edit the mtime cannot.
+    pub config_stamps: Vec<Option<(std::time::SystemTime, u64)>>,
+    /// When the watcher may retry a config that failed to load (config.rs `watch`):
+    /// without it a broken file would error-broadcast once a second.
+    pub config_retry_after: Option<Instant>,
+    /// The user's AI consent toggles (Settings → AI), watched on a GLib thread and read
+    /// lock-free: the IPC socket and the privileged Wayland globals gate on the same
+    /// snapshot (sandbox.rs). All-denied until the first snapshot lands.
+    pub consent: veltrix_access::ConsentWatch,
 
     pub space: Space<Window>,
     pub popups: PopupManager,
@@ -150,8 +167,20 @@ impl Hyalo {
 
         let compositor_state = CompositorState::new_v6::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
-        // The privileged globals are not advertised to a sandboxed client (sandbox.rs).
+        // The privileged globals are not advertised to a sandboxed client (sandbox.rs),
+        // and the watching/driving ones also need the user's consent toggle (or, for
+        // capture, a shell role). The watch starts after the listener below: its GLib
+        // thread must not precede the session-env publication (S11, main.rs).
         let unrestricted = crate::sandbox::unrestricted;
+        let consent = veltrix_access::ConsentWatch::default();
+        let capture_filter = {
+            let consent = consent.clone();
+            move |c: &Client| crate::sandbox::capture_allowed(c, &consent)
+        };
+        let control_filter = {
+            let consent = consent.clone();
+            move |c: &Client| crate::sandbox::control_allowed(c, &consent)
+        };
         let layer_shell_state = WlrLayerShellState::new_with_filter::<Self, _>(&dh, unrestricted);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
@@ -184,37 +213,42 @@ impl Hyalo {
         focus_grab::init(&dh);
         crate::protocols::window_controls::init(&dh);
         // The Assistant's computer use: synthetic pointer (veltrix-input) and keyboard (wtype).
-        crate::protocols::virtual_pointer::init(&dh);
+        crate::protocols::virtual_pointer::init(&dh, consent.clone());
         // Input methods (handlers.rs): apps speak text-input; the input method itself (fcitx5)
         // reads every key, so a sandboxed client is not offered it.
         smithay::wayland::text_input::TextInputManagerState::new::<Self>(&dh);
         smithay::wayland::input_method::InputMethodManagerState::new::<Self, _>(&dh, unrestricted);
         // The screen recorder (wf-recorder) speaks wlr-screencopy only.
-        crate::protocols::screencopy::init(&dh);
+        crate::protocols::screencopy::init(&dh, consent.clone());
         // ...and never while the session is locked (lock.rs: `locked_flag`).
         let locked = lock.locked_flag();
+        // Synthetic typing needs allow-computer-control, and never while locked. This
+        // filter is bind-time only (Smithay dispatches the keys itself, no per-request
+        // hook): a keyboard bound before locking/revoking keeps its object — sandbox.rs
+        // documents the residual.
+        let vk_filter = control_filter.clone();
         smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState::new::<Self, _>(&dh, move |c| {
-            unrestricted(c) && !locked.load(std::sync::atomic::Ordering::Acquire)
+            vk_filter(c) && !locked.load(std::sync::atomic::Ordering::Acquire)
         });
         // Window capture for the shell's thumbnails (capture.rs).
         let foreign_toplevel_list =
-            smithay::wayland::foreign_toplevel_list::ForeignToplevelListState::new_with_filter::<Self>(&dh, unrestricted);
+            smithay::wayland::foreign_toplevel_list::ForeignToplevelListState::new_with_filter::<Self>(&dh, capture_filter.clone());
         let toplevel_capture_source =
-            smithay::wayland::image_capture_source::ToplevelCaptureSourceState::new_with_filter::<Self, _>(&dh, unrestricted);
+            smithay::wayland::image_capture_source::ToplevelCaptureSourceState::new_with_filter::<Self, _>(&dh, capture_filter.clone());
         let image_copy_capture =
-            smithay::wayland::image_copy_capture::ImageCopyCaptureState::new_with_filter::<Self, _>(&dh, unrestricted);
+            smithay::wayland::image_copy_capture::ImageCopyCaptureState::new_with_filter::<Self, _>(&dh, capture_filter.clone());
         let output_capture_source =
-            smithay::wayland::image_capture_source::OutputCaptureSourceState::new_with_filter::<Self, _>(&dh, unrestricted);
+            smithay::wayland::image_capture_source::OutputCaptureSourceState::new_with_filter::<Self, _>(&dh, capture_filter.clone());
         // Reading and setting the clipboard without a focused surface is a privilege too.
         let ext_data_control = smithay::wayland::selection::ext_data_control::DataControlState::new::<Self, _>(
             &dh,
             Some(&primary_selection_state),
-            unrestricted,
+            control_filter.clone(),
         );
         let wlr_data_control = smithay::wayland::selection::wlr_data_control::DataControlState::new::<Self, _>(
             &dh,
             Some(&primary_selection_state),
-            unrestricted,
+            control_filter.clone(),
         );
         material::init(&dh);
         crate::protocols::drag_feedback::init(&dh);
@@ -253,6 +287,17 @@ impl Hyalo {
         seat.add_pointer();
 
         let socket_name = Self::init_wayland_listener(display, &loop_handle);
+        // HYALO_SOCKET for the children autostart spawns: published here, the earliest
+        // point the socket name exists and before backend init, Xwayland, IPC and the
+        // consent thread spawn anything of ours — not in ipc::server::start, which ran
+        // after Xwayland's threads. Same honest residual as main.rs publish_session_env
+        // (S11): backend construction already ran, so this is not provably
+        // single-threaded against C-library threads.
+        // Safety: see above; nothing we spawned reads the environment yet.
+        unsafe {
+            std::env::set_var("HYALO_SOCKET", crate::ipc::socket_path(&socket_name.to_string_lossy()));
+        }
+        consent.start_watching();
         let rules_config = config.rules.clone();
         let binds = crate::binds::parse_binds(&config.binds).unwrap_or_else(|err| {
             tracing::error!("key bindings not loaded: {err}");
@@ -268,7 +313,14 @@ impl Hyalo {
             loop_signal,
             backend,
             config,
+            display_choices: crate::config::display_choices().unwrap_or_else(|err| {
+                tracing::error!("display choices not loaded, auto-detection only: {err}");
+                Default::default()
+            }),
+            resolved_outputs: Default::default(),
             config_stamps: crate::config::stamps(),
+            config_retry_after: None,
+            consent,
             space: Space::default(),
             popups: PopupManager::default(),
             compositor_state,
@@ -340,8 +392,11 @@ impl Hyalo {
         loop_handle
             .insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, state| {
                 // Safety: the display is never dropped while the loop runs.
-                unsafe {
-                    display.get_mut().dispatch_clients(state).unwrap();
+                // A dispatch error (a client disconnecting mid-round) must not kill the
+                // session (S12): log it and keep serving the rest.
+                let dispatched = unsafe { display.get_mut().dispatch_clients(state) };
+                if let Err(err) = dispatched {
+                    tracing::warn!(?err, "dispatching Wayland clients failed");
                 }
                 Ok(PostAction::Continue)
             })
@@ -655,6 +710,11 @@ pub struct ClientState {
     pub security_context: Option<smithay::wayland::security_context::SecurityContext>,
     /// "pid (command)", read when it connects: by its disconnection the process may be gone.
     pub process: std::sync::OnceLock<String>,
+    /// (pid, uid) from the socket credentials at connect: the global filters get no
+    /// DisplayHandle to ask with, and the consent gate needs the identity (sandbox.rs).
+    /// A Mutex, not a OnceLock: `identify` runs right after insert, before any registry
+    /// request is dispatched, and the filter reads it on this same thread.
+    pub credentials: std::sync::Mutex<Option<(u32, u32)>>,
 }
 
 impl ClientState {
@@ -662,6 +722,9 @@ impl ClientState {
     pub fn identify(client: &Client, display: &DisplayHandle) {
         let Some(data) = client.get_data::<ClientState>() else { return };
         let Ok(credentials) = client.get_credentials(display) else { return };
+        if credentials.pid > 0 {
+            *data.credentials.lock().unwrap() = Some((credentials.pid as u32, credentials.uid));
+        }
         let command = std::fs::read_to_string(format!("/proc/{}/comm", credentials.pid)).unwrap_or_default();
         let _ = data.process.set(format!("{} ({})", credentials.pid, command.trim()));
     }

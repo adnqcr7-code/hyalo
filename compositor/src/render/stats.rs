@@ -113,8 +113,9 @@ thread_local! {
     static CURRENT: RefCell<Option<String>> = const { RefCell::new(None) };
     static FRAME: Cell<GlassCounts> = Cell::new(GlassCounts::default());
     static OUTPUTS: RefCell<HashMap<String, OutputState>> = RefCell::new(HashMap::new());
-    /// Bytes of GPU memory each glass texture holds, by GL name.
-    static TEXTURES: RefCell<HashMap<u32, u64>> = RefCell::new(HashMap::new());
+    /// Bytes of GPU memory each glass texture holds, by GL context and name: names
+    /// are per context, so two GPUs can each hold a texture 5 (#39).
+    static TEXTURES: RefCell<HashMap<(u64, u32), u64>> = RefCell::new(HashMap::new());
     static OVERLAY: Cell<bool> = Cell::new(std::env::var_os("HYALO_DEBUG_OVERLAY").is_some_and(|v| v != "0"));
     static GPU: RefCell<GpuClock> = RefCell::new(GpuClock::default());
 }
@@ -132,12 +133,21 @@ pub fn count(f: impl FnOnce(&mut GlassCounts)) {
     });
 }
 
-pub fn texture_alloc(tex: u32, bytes: u64) {
-    TEXTURES.with(|t| t.borrow_mut().insert(tex, bytes));
+/// A glass texture of `bytes` was made in GL context `context` (glass_gl.rs
+/// `Programs::id`): counted until `texture_free` of the same pair. A name freed
+/// late (the trash) cannot be handed out again in its context before then, and
+/// another context's same name is another entry, so neither can erase the other.
+pub fn texture_alloc(context: u64, tex: u32, bytes: u64) {
+    TEXTURES.with(|t| t.borrow_mut().insert((context, tex), bytes));
 }
 
-pub fn texture_free(tex: u32) {
-    TEXTURES.with(|t| t.borrow_mut().remove(&tex));
+pub fn texture_free(context: u64, tex: u32) {
+    TEXTURES.with(|t| t.borrow_mut().remove(&(context, tex)));
+}
+
+/// GPU memory the glass's caches hold, bytes.
+pub fn glass_texture_bytes() -> u64 {
+    TEXTURES.with(|t| t.borrow().values().sum())
 }
 
 pub fn overlay_enabled() -> bool {
@@ -465,7 +475,7 @@ pub fn snapshot() -> Stats {
     Stats {
         window_ms: WINDOW.as_millis() as u64,
         outputs,
-        glass_texture_bytes: TEXTURES.with(|t| t.borrow().values().sum()),
+        glass_texture_bytes: glass_texture_bytes(),
         gpu_time,
         overlay: overlay_enabled(),
     }
@@ -629,6 +639,21 @@ mod gpu_tests {
         assert_eq!(client, 6556);
         assert_eq!(engines, vec![("gfx".to_string(), 37879210026), ("compute".to_string(), 141560541)], "the capacity is no time");
         assert!(read_fdinfo("pos:\t0\nflags:\t02\n").is_none(), "an fd that is not a DRM client");
+    }
+
+    #[test]
+    fn glass_textures_are_counted_per_gl_context_not_per_name() {
+        // Two GPUs, each with a texture 5; the first's is freed late, after the
+        // second's was made. Context ids no other test uses.
+        let (a, b) = (u64::MAX - 1, u64::MAX);
+        let before = glass_texture_bytes();
+        texture_alloc(a, 5, 100);
+        texture_alloc(b, 5, 40);
+        assert_eq!(glass_texture_bytes(), before + 140, "both counted, not one over the other");
+        texture_free(a, 5);
+        assert_eq!(glass_texture_bytes(), before + 40, "freeing one leaves the other's");
+        texture_free(b, 5);
+        assert_eq!(glass_texture_bytes(), before);
     }
 }
 

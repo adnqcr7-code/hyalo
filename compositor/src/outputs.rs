@@ -9,6 +9,7 @@
 //! where it was — their boxes are kept relative to their output.
 
 use serde::Serialize;
+use std::collections::BTreeMap;
 use smithay::{
     output::{Output, Scale},
     reexports::input as libinput,
@@ -32,7 +33,12 @@ pub fn arrange(state: &mut Hyalo) {
             state.space.unmap_output(o);
             continue;
         }
-        match state.config.outputs.get(&o.name()).and_then(|c| c.position) {
+        match state
+            .resolved_outputs
+            .get(&o.name())
+            .and_then(|c| c.position)
+            .or_else(|| state.config.outputs.get(&o.name()).and_then(|c| c.position))
+        {
             Some((x, y)) => {
                 state.space.map_output(o, (x, y));
                 if let Some(g) = state.space.output_geometry(o) {
@@ -147,6 +153,7 @@ pub struct ModeInfo {
     /// mHz.
     pub refresh: i32,
     pub preferred: bool,
+    pub interlaced: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -171,6 +178,40 @@ pub struct OutputInfo {
     pub vrr_enabled: bool,
     /// What the configuration asks: `false`, `true` or `"fullscreen"`.
     pub vrr: Vrr,
+    /// What auto-detection would choose for this display on its own:
+    /// native resolution at its best refresh, and the DPI scale for it.
+    pub auto_mode: Option<ModeInfo>,
+    pub auto_scale: f64,
+    /// Real DPI from the EDID size, when that size was plausible.
+    pub dpi: Option<f64>,
+    pub auto_reason: String,
+    /// Where each field in force came from: "auto", "settings", "profile",
+    /// "remembered", "hyalo.toml" or "shipped".
+    pub sources: BTreeMap<String, String>,
+}
+
+/// The auto choice for a mode list + physical size, as IPC reports it.
+fn auto_fields(
+    modes: &[ModeInfo],
+    physical_size: (i32, i32),
+    internal: bool,
+) -> (Option<ModeInfo>, f64, Option<f64>, String) {
+    let tuples: Vec<_> = modes
+        .iter()
+        .map(|m| (m.width, m.height, m.refresh, m.preferred, m.interlaced))
+        .collect();
+    let Some(i) = crate::display::model::best_mode_index(&tuples) else {
+        return (None, 1.0, None, "no advertised modes".into());
+    };
+    let mode = modes[i].clone();
+    let (scale, dpi, reason) = crate::display::model::auto_scale(
+        mode.width,
+        mode.height,
+        physical_size.0,
+        physical_size.1,
+        internal,
+    );
+    (Some(mode), scale, dpi, reason.into())
 }
 
 pub fn info(state: &Hyalo) -> Vec<OutputInfo> {
@@ -179,10 +220,25 @@ pub fn info(state: &Hyalo) -> Vec<OutputInfo> {
         height: m.size.h,
         refresh: m.refresh,
         preferred,
+        interlaced: false,
     };
     let from_output = |o: &Output, modes: Vec<ModeInfo>, powered: bool, vrr: (bool, bool)| {
         let props = o.physical_properties();
         let geo = state.space.output_geometry(o);
+        let (auto_mode, auto_scale, dpi, auto_reason) = if o.name() == "winit" {
+            (
+                modes.first().cloned(),
+                1.0,
+                None,
+                "nested window".to_string(),
+            )
+        } else {
+            auto_fields(
+                &modes,
+                (props.size.w, props.size.h),
+                crate::display::model::internal(&o.name()),
+            )
+        };
         OutputInfo {
             name: o.name(),
             make: props.make,
@@ -199,7 +255,19 @@ pub fn info(state: &Hyalo) -> Vec<OutputInfo> {
             logical_size: geo.map(|g| (g.size.w, g.size.h)),
             vrr_supported: vrr.0,
             vrr_enabled: vrr.1,
-            vrr: state.config.outputs.get(&o.name()).map_or(Vrr::Off, |c| c.vrr),
+            vrr: state
+                .resolved_outputs
+                .get(&o.name())
+                .or_else(|| state.config.outputs.get(&o.name()))
+                .map_or(Vrr::Off, |c| c.vrr),
+            auto_mode,
+            auto_scale,
+            dpi,
+            auto_reason,
+            sources: crate::display::sources(state)
+                .get(&o.name())
+                .cloned()
+                .unwrap_or_default(),
         }
     };
     match &state.backend {
@@ -219,32 +287,54 @@ pub fn info(state: &Hyalo) -> Vec<OutputInfo> {
                     .modes()
                     .iter()
                     .map(|m| {
-                        mode_info(
+                        let mut info = mode_info(
                             smithay::output::Mode::from(*m),
                             m.mode_type().contains(smithay::reexports::drm::control::ModeTypeFlags::PREFERRED),
-                        )
+                        );
+                        info.interlaced = m
+                            .flags()
+                            .contains(smithay::reexports::drm::control::ModeFlags::INTERLACE);
+                        info
                     })
                     .collect();
                 match surface {
                     Some(s) => from_output(&s.output, modes, s.powered, tty.vrr_state(&s.output)),
-                    None => OutputInfo {
-                        name: crate::backend::tty::connector_name(conn),
-                        make: String::new(),
-                        model: String::new(),
-                        serial: String::new(),
-                        physical_size: conn.size().map(|(w, h)| (w as i32, h as i32)).unwrap_or_default(),
-                        enabled: false,
-                        powered: false,
-                        modes,
-                        current_mode: None,
-                        scale: 1.0,
-                        transform: "normal".into(),
-                        position: None,
-                        logical_size: None,
-                        vrr_supported: false,
-                        vrr_enabled: false,
-                        vrr: Vrr::Off,
-                    },
+                    None => {
+                        let name = crate::backend::tty::connector_name(conn);
+                        let physical_size =
+                            conn.size().map(|(w, h)| (w as i32, h as i32)).unwrap_or_default();
+                        let (auto_mode, auto_scale, dpi, auto_reason) = auto_fields(
+                            &modes,
+                            physical_size,
+                            crate::display::model::internal(&name),
+                        );
+                        OutputInfo {
+                            sources: crate::display::sources(state)
+                                .get(&name)
+                                .cloned()
+                                .unwrap_or_default(),
+                            name,
+                            make: String::new(),
+                            model: String::new(),
+                            serial: String::new(),
+                            physical_size,
+                            enabled: false,
+                            powered: false,
+                            modes,
+                            current_mode: None,
+                            scale: 1.0,
+                            transform: "normal".into(),
+                            position: None,
+                            logical_size: None,
+                            vrr_supported: false,
+                            vrr_enabled: false,
+                            vrr: Vrr::Off,
+                            auto_mode,
+                            auto_scale,
+                            dpi,
+                            auto_reason,
+                        }
+                    }
                 }
             })
             .collect(),

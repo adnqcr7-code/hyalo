@@ -33,8 +33,10 @@ pub enum Action {
     CloseWindow(Option<WindowId>),
     /// SIGKILL the process owning the window — a real force-kill, NOT the polite
     /// `CloseWindow` above: the app gets no save prompt and unsaved work is lost.
-    /// The PID comes from the window's own client credentials (`wm::window_pid`),
-    /// never from a title or an app id.
+    /// The PID is authenticated only (`wm::window_pid`: socket credentials, or the X
+    /// server's word — never the client-set `_NET_WM_PID`, a title or an app id), and
+    /// refused unless it is an ordinary process that is not Hyalo itself
+    /// (`killable_pid`): pid -1, 0 or our own would kill far more than the window.
     KillWindow(Option<WindowId>),
     FocusWindow(WindowId),
     Focus(Direction),
@@ -107,6 +109,20 @@ fn missing_workspace(t: &WorkspaceTarget) -> Result<(), String> {
         WorkspaceTarget::Number(n) => Err(format!("no workspace {n}")),
         _ => Ok(()),
     }
+}
+
+/// Whether `pid` may be signalled to kill a window: an ordinary process, not init, not
+/// a process group (0), not every process the user owns (-1 and below, which is what a
+/// client-set `_NET_WM_PID` of 0xFFFFFFFF used to become), and not Hyalo itself.
+fn killable_pid(pid: i32, own: i32) -> bool {
+    pid > 1 && pid != own
+}
+
+/// A resize step held to the span it acts on: `resize 2147483647 0` over IPC is a
+/// request to grow past the screen, not arithmetic to overflow on the way (`size + dx`,
+/// and the layout's `-dx`, both wrap at the extremes).
+fn bounded_delta(delta: i32, span: i32) -> i32 {
+    delta.clamp(-span.max(0), span.max(0))
 }
 
 fn int(arg: Option<&&str>, what: &str) -> Result<i32, String> {
@@ -334,12 +350,16 @@ impl Hyalo {
                 let Some(window) = self.wm.get(id).map(|m| m.window.clone()) else {
                     return Err(format!("no window {id}"));
                 };
-                // The PID is the window's own client, by its socket (Wayland) or as the
-                // X server knows it (X11) — never Xwayland's, which is our own child
-                // (`wm::window_pid`). No PID, no kill: a window with no owner to signal
-                // is refused, not silently "killed".
+                // The PID is authenticated only (`wm::window_pid`) — and even then it is
+                // checked before it is signalled: `kill` reads 0 as the process group
+                // and -1 as every process the user owns, so a pid that is not an
+                // ordinary other process is refused, not signalled. No PID, no kill: a
+                // window with no owner to signal is refused, not silently "killed".
                 let pid = super::window_pid(&window, &self.display_handle)
                     .ok_or_else(|| format!("window {id} has no process to kill"))?;
+                if !killable_pid(pid, std::process::id() as i32) {
+                    return Err(format!("window {id}: refusing to kill pid {pid}"));
+                }
                 if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
                     return Err(format!("could not kill window {id} (pid {pid}): {}", std::io::Error::last_os_error()));
                 }
@@ -404,7 +424,14 @@ impl Hyalo {
                 let id = self.target(w)?;
                 let want = if matches!(action, Action::Fullscreen(_)) { Fullscreen::Fullscreen } else { Fullscreen::Maximized };
                 let now = self.wm.get(id).unwrap().fullscreen;
-                self.set_fullscreen(id, if now == want { Fullscreen::None } else { want });
+                let mode = if now == want { Fullscreen::None } else { want };
+                self.set_fullscreen(id, mode);
+                // The user named this window: going fullscreen or maximized, it takes
+                // the keyboard too (`set_fullscreen` itself only moves the focus when a
+                // client's own request would hide the focused window).
+                if mode != Fullscreen::None && self.wm.focused != Some(id) {
+                    self.focus_window(Some(id));
+                }
             }
             Action::Pseudo(w) => {
                 let id = self.target(w)?;
@@ -414,6 +441,9 @@ impl Hyalo {
                 self.wm.dirty_windows = true;
                 self.arrange_workspace(ws);
                 self.sync_space();
+                if let Some(output) = self.wm.workspaces.get(&ws).map(|w| w.output.clone()) {
+                    self.refresh_pointer_focus_on(&output);
+                }
             }
             Action::Pin(w) => {
                 let id = self.target(w)?;
@@ -498,6 +528,7 @@ impl Hyalo {
         self.wm.dirty_windows = true;
         self.arrange_workspace(ws);
         self.sync_space();
+        self.refresh_pointer_focus_on(&output.name());
         Ok(())
     }
 
@@ -511,18 +542,24 @@ impl Hyalo {
             let area = self.floating_area(&output);
             let og = self.space.output_geometry(&output).unwrap_or_default();
             let r = m.rect;
-            let size = smithay::utils::Size::from(((r.size.w + dx).max(1), (r.size.h + dy).max(1)));
+            // Held to the area before the addition: an IPC `resize 2147483647 0` grew
+            // the size straight past i32 (wrap in release, panic in debug).
+            let size = smithay::utils::Size::from((
+                r.size.w.saturating_add(bounded_delta(dx, area.size.w)).max(1),
+                r.size.h.saturating_add(bounded_delta(dy, area.size.h)).max(1),
+            ));
             let r = super::clamp_floating_with_bar(smithay::utils::Rectangle::new(r.loc, size), area, m.bar());
             self.wm.get_mut(id).unwrap().float_rect = Some(smithay::utils::Rectangle::new(r.loc - og.loc, r.size));
         } else {
             let area = super::inset(self.work_area(&output), self.config.layout.gaps_out);
             if let Some(w) = self.wm.workspaces.get_mut(&ws) {
-                layout::grow(w.layout.as_mut(), id, dx, dy, area);
+                layout::grow(w.layout.as_mut(), id, bounded_delta(dx, area.size.w), bounded_delta(dy, area.size.h), area);
             }
         }
         self.wm.dirty_windows = true;
         self.arrange_workspace(ws);
         self.sync_space();
+        self.refresh_pointer_focus_on(&output.name());
     }
 
     /// The nearest window in a direction, among those shown on every output: from the
@@ -617,6 +654,26 @@ mod tests {
         assert_eq!(p("kill-window"), Ok(Action::KillWindow(None)));
         assert_eq!(p("kill-window 12"), Ok(Action::KillWindow(Some(12))));
         assert_eq!(p("unminimize 12"), Ok(Action::Unminimize(12)));
+    }
+
+    #[test]
+    fn a_kill_only_ever_names_an_ordinary_other_process() {
+        let own = 4242;
+        assert!(killable_pid(4243, own));
+        assert!(killable_pid(2, own));
+        // The group, everyone, init, and Hyalo itself: never signalled.
+        for pid in [0, -1, i32::MIN, 1, own] {
+            assert!(!killable_pid(pid, own), "pid {pid} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_resize_step_is_held_to_the_screen_it_acts_on() {
+        assert_eq!(bounded_delta(30, 1920), 30);
+        assert_eq!(bounded_delta(-30, 1920), -30);
+        assert_eq!(bounded_delta(i32::MAX, 1920), 1920);
+        assert_eq!(bounded_delta(i32::MIN, 1080), -1080);
+        assert_eq!(bounded_delta(10, 0), 0);
     }
 
     #[test]

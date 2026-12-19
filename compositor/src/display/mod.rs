@@ -6,7 +6,7 @@ pub mod model;
 mod store;
 use crate::{
     backend::Backend,
-    config::{OutputConfig, Vrr},
+    config::{DisplayChoices, OutputConfig, Vrr},
     state::Hyalo,
 };
 use bus::{Error, Result};
@@ -48,7 +48,7 @@ pub enum Event {
         expires: Instant,
     },
     OwnerLost(String),
-    Loaded(Profiles, BTreeMap<String, OutputConfig>, String),
+    Loaded(Profiles, String),
     Saved(u64, std::result::Result<(), String>),
 }
 #[derive(Debug, Default, Clone)]
@@ -90,11 +90,31 @@ impl Lease {
         if !self.waiting.is_empty() {
             return false;
         }
+        self.activate(now, deadline_us);
+        true
+    }
+    fn activate(&mut self, now: Instant, deadline_us: u64) {
         self.activated = true;
         self.deadline = now + Duration::from_secs(15);
         self.deadline_us = deadline_us;
-        true
     }
+}
+
+/// The outputs a preview waits to see a frame from: those the new layout enables AND that
+/// can show one. An enabled output that is DPMS-off draws nothing, so waiting for its frame
+/// burned the whole 5 s deadline and always rolled back; it is excluded — `apply` already
+/// verified its mode and enabled state, and nobody can see it to confirm it anyway. An
+/// output the preview itself enables was disabled (not DPMS-off) and comes up powered, so
+/// it is waited for.
+fn waiting_for(layout: &Layout, outputs: &[Output]) -> BTreeSet<String> {
+    layout
+        .outputs
+        .iter()
+        .filter(|s| s.enabled)
+        .filter_map(|s| outputs.iter().find(|o| o.id == s.id))
+        .filter(|o| !(o.enabled && !o.powered))
+        .map(|o| o.connector.clone())
+        .collect()
 }
 struct Commit {
     serial: u64,
@@ -122,8 +142,11 @@ pub struct State {
     lease_timer: Option<RegistrationToken>,
     signal: Option<mpsc::SyncSender<()>>,
     last_error: String,
-    overrides: BTreeMap<String, OutputConfig>,
-    legacy: BTreeMap<String, OutputConfig>,
+    /// Per-connector field provenance from the last resolve ("auto",
+    /// "settings", "profile", …), for IPC reporting.
+    sources: BTreeMap<String, BTreeMap<String, String>>,
+    /// Layout before the last topology change, by identity (model::Seed).
+    seed: Seed,
     snapshot: Option<Arc<Mutex<Snapshot>>>,
     hardware: Option<Arc<Mutex<hardware::Snapshot>>>,
     store: Option<mpsc::Sender<store::Save>>,
@@ -173,7 +196,6 @@ fn mutation_allowed(state: &Hyalo) -> Result<()> {
 pub fn start(state: &mut Hyalo) {
     state.displays.epoch = now_us(state).max(1);
     state.displays.revision = 1;
-    state.displays.legacy = state.config.outputs.clone();
     let (tx, rx) = channel::channel();
     state
         .loop_handle
@@ -229,6 +251,7 @@ fn snapshot(state: &Hyalo) -> Snapshot {
                 "preview".into(),
                 "profiles".into(),
                 "identify".into(),
+                "auto".into(),
             ];
             if matches!(state.backend, Backend::Tty(_)) {
                 c.push("mirror".into());
@@ -309,16 +332,21 @@ fn mode_id(w: i32, h: i32, r: i32) -> String {
 }
 fn inventory(state: &Hyalo) -> Vec<Output> {
     let raw = crate::outputs::info(state);
-    let mut identities = BTreeMap::new();
+    let mut identities: BTreeMap<String, Option<Identity>> = BTreeMap::new();
     if let Backend::Tty(tty) = &state.backend {
         for (_, c) in tty.connectors() {
-            identities.insert(crate::backend::tty::connector_name(c), tty.display_identity(c));
+            // Duplicate connector names across GPUs must not conflate two
+            // displays into one identity.
+            identities
+                .entry(crate::backend::tty::connector_name(c))
+                .and_modify(|v| *v = None)
+                .or_insert_with(|| Some(tty.display_identity(c)));
         }
     }
     let keys: Vec<String> = raw
         .iter()
         .map(|o| {
-            let i = identities.get(&o.name).cloned().unwrap_or_default();
+            let i = identities.get(&o.name).cloned().flatten().unwrap_or_default();
             let fields = if !i.serial.trim().is_empty() {
                 vec![i.make.trim(), i.model.trim(), i.serial.trim()]
             } else if !i.edid.is_empty() {
@@ -333,15 +361,25 @@ fn inventory(state: &Hyalo) -> Vec<Output> {
         .iter()
         .zip(&keys)
         .map(|(o, key)| {
-            let i = identities.get(&o.name).cloned().unwrap_or_default();
+            let i = identities.get(&o.name).cloned().flatten().unwrap_or_default();
             let identity = if keys.iter().filter(|k| *k == key).count() > 1 {
                 format!("{key}:{}", i.port)
             } else {
                 key.clone()
             };
+            // Interlaced modes are dropped when a progressive mode of the
+            // same size exists: their field rate masquerades as a high
+            // refresh, and a desktop never wants interlace over progressive.
+            // They stay only when nothing progressive is offered at that size.
             let modes: Vec<Mode> = o
                 .modes
                 .iter()
+                .filter(|m| {
+                    !m.interlaced
+                        || !o.modes
+                            .iter()
+                            .any(|p| !p.interlaced && p.width == m.width && p.height == m.height)
+                })
                 .map(|m| Mode {
                     id: mode_id(m.width, m.height, m.refresh),
                     width: m.width,
@@ -350,7 +388,7 @@ fn inventory(state: &Hyalo) -> Vec<Output> {
                     preferred: m.preferred,
                 })
                 .collect();
-            let cfg = state.config.outputs.get(&o.name);
+            let cfg = state.resolved_outputs.get(&o.name).or_else(|| state.config.outputs.get(&o.name));
             let mode = o
                 .current_mode
                 .as_ref()
@@ -426,12 +464,45 @@ fn refresh(state: &mut Hyalo) -> bool {
     let topology = serde_json::to_string(
         &outputs
             .iter()
-            .map(|o| (&o.connector, &o.identity, &o.modes))
+            .map(|o| {
+                (
+                    &o.connector,
+                    &o.identity,
+                    &o.modes,
+                    o.physical_width_mm,
+                    o.physical_height_mm,
+                    o.vrr_supported,
+                )
+            })
             .collect::<Vec<_>>(),
     )
     .unwrap();
     let changed = topology != state.displays.topology;
     if changed {
+        // Remember where everything was, by identity, before ids change:
+        // plugging in a display must not rearrange the ones already there.
+        if !state.displays.outputs.is_empty()
+            && state.displays.lease.is_none()
+            && state.displays.lid_before.is_none()
+        {
+            let before = current_layout(state);
+            state.displays.seed = Seed {
+                settings: before
+                    .outputs
+                    .iter()
+                    .filter_map(|s| {
+                        let o = state.displays.outputs.iter().find(|o| o.id == s.id)?;
+                        Some((o.identity.clone(), s.clone()))
+                    })
+                    .collect(),
+                primary: state
+                    .displays
+                    .outputs
+                    .iter()
+                    .find(|o| o.id == before.primary)
+                    .map(|o| o.identity.clone()),
+            };
+        }
         state.displays.generation += 1;
         state.displays.topology = topology;
     }
@@ -456,7 +527,7 @@ fn reconcile(state: &mut Hyalo) {
     {
         safe_layout(state);
     }
-    if state.displays.reconcile_needed && state.displays.commit.is_none() {
+    if state.displays.reconcile_needed && state.displays.commit.is_none() && active(state) {
         state.displays.reconcile_needed = false;
         rollback(state, "topology changed");
         state.displays.lid_before = None;
@@ -492,10 +563,8 @@ fn check_version(state: &Hyalo, epoch: u64, revision: u64) -> Result<()> {
 }
 fn handle(state: &mut Hyalo, event: Event) {
     match event {
-        Event::Loaded(p, overrides, error) => {
+        Event::Loaded(p, error) => {
             state.displays.last_error = error;
-            state.displays.overrides = overrides;
-            state.displays.legacy = state.config.outputs.clone();
             state.displays.profiles = p;
             state.displays.loaded = true;
             state.displays.ready = true;
@@ -615,26 +684,11 @@ fn command_inner(state: &mut Hyalo, owner: String, command: Command, reply: Repl
                     return Some(Err(Error::Unsupported(e)));
                 }
             }
-            if let Err(e) = check_overrides(state, &layout) {
-                return Some(Err(Error::InvalidLayout(e)));
-            }
             let before = current_layout(state);
             state.displays.serial += 1;
             let token = format!("{}-{}", state.displays.epoch, state.displays.serial);
             let started = Instant::now();
-            let waiting = layout
-                .outputs
-                .iter()
-                .filter(|s| s.enabled)
-                .filter_map(|s| {
-                    state
-                        .displays
-                        .outputs
-                        .iter()
-                        .find(|o| o.id == s.id)
-                        .map(|o| o.connector.clone())
-                })
-                .collect();
+            let waiting = waiting_for(&layout, &state.displays.outputs);
             state.displays.lease = Some(Lease {
                 owner,
                 token,
@@ -660,7 +714,20 @@ fn command_inner(state: &mut Hyalo, owner: String, command: Command, reply: Repl
                 publish(state);
                 return None;
             }
+            // Nothing to wait for (every enabled output is DPMS-off): the apply already
+            // verified the layout, so the preview is active at once instead of expiring.
+            let deadline_us = now_us(state) + 15_000_000;
+            let reply = match &mut state.displays.lease {
+                Some(l) if l.waiting.is_empty() && !l.activated => {
+                    l.activate(Instant::now(), deadline_us);
+                    l.reply.take()
+                }
+                _ => None,
+            };
             publish(state);
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(pending(state)));
+            }
             None
         }
         Command::Confirm(token) => {
@@ -672,7 +739,17 @@ fn command_inner(state: &mut Hyalo, owner: String, command: Command, reply: Repl
                 return Some(Err(Error::Expired("preview not active or expired".into())));
             }
             let mut profiles = state.displays.profiles.clone();
-            profiles.remember(&state.displays.outputs, &l.after);
+            // Provenance: fields the user changed in this preview are
+            // theirs; untouched fields keep their previous provenance and
+            // are never newly frozen from auto/config values.
+            let prev = state.displays.profiles.recall_locked(&state.displays.outputs);
+            profiles.remember(
+                &state.displays.outputs,
+                &l.after,
+                &l.before,
+                prev.as_ref().map(|(_, locked, _)| locked),
+                prev.as_ref().is_some_and(|(_, _, primary)| *primary),
+            );
             state.displays.serial += 1;
             let serial = state.displays.serial;
             if state
@@ -791,7 +868,7 @@ fn apply(state: &mut Hyalo, layout: &Layout) -> std::result::Result<(), String> 
                     _ => Vrr::Off,
                 },
             };
-            state.config.outputs.insert(o.connector.clone(), cfg.clone());
+            state.resolved_outputs.insert(o.connector.clone(), cfg.clone());
             configs.push((o.connector.clone(), cfg));
         }
         configs.sort_by_key(|(_, c)| !c.enabled);
@@ -845,24 +922,92 @@ fn safe_layout(state: &mut Hyalo) {
         state.displays.last_error = format!("safe output recovery failed: {e}");
     }
 }
+/// Resolve the layout for the connected outputs from every tier
+/// (model::resolve): Settings profile > remembered per-display choice >
+/// settings file > user hyalo.toml > auto > shipped. With `with_profile`
+/// false this is the baseline a confirmation is diffed against.
+fn resolve_current(state: &Hyalo, with_profile: bool, seed: &Seed) -> (Layout, Sources) {
+    let outputs = &state.displays.outputs;
+    let profile = with_profile
+        .then(|| state.displays.profiles.recall_locked(outputs))
+        .flatten();
+    resolve_seeded(
+        outputs,
+        profile.as_ref(),
+        &state.displays.profiles.displays,
+        &state.display_choices.settings,
+        &state.display_choices.user,
+        &state.display_choices.shipped,
+        seed,
+    )
+}
+
 fn restore_profile(state: &mut Hyalo) {
-    if state.displays.commit.is_some() || !active(state) {
+    if state.displays.commit.is_some() {
+        return;
+    }
+    if !active(state) {
+        // VT inactive: apply on return instead of forgetting the change.
+        state.displays.reconcile_needed = true;
         return;
     }
     let outputs = state.displays.outputs.clone();
     if outputs.is_empty() {
         return;
     }
-    let recalled = state.displays.profiles.recall(&outputs);
-    let mut layout = recalled.clone().unwrap_or_else(|| default_layout(&outputs));
-    if recalled.is_none() {
-        merge_configs(&outputs, &mut layout, &state.displays.legacy);
+    // The seed is for this topology transition only; a later config reload
+    // must see auto again where the user deleted a choice.
+    let seed = std::mem::take(&mut state.displays.seed);
+    let (layout, sources) = resolve_current(state, true, &seed);
+    for s in &layout.outputs {
+        if let Some(o) = outputs.iter().find(|o| o.id == s.id) {
+            let auto = auto_choice(o);
+            tracing::info!(
+                connector = %o.connector,
+                make = %o.make,
+                model = %o.model,
+                physical_mm = ?(o.physical_width_mm, o.physical_height_mm),
+                auto_mode = auto.as_ref().map(|a| a.mode.as_str()),
+                auto_scale = auto.as_ref().map(|a| a.scale),
+                dpi = auto.as_ref().and_then(|a| a.dpi),
+                reason = auto.as_ref().map(|a| a.reason),
+                mode = %s.mode,
+                scale = s.scale,
+                enabled = s.enabled,
+                sources = ?sources.get(&s.id),
+                "display resolved"
+            );
+        }
     }
-    merge_overrides(state, &mut layout);
-    if let Err(e) = validate(layout.clone(), &outputs).and_then(|l| apply(state, &l)) {
-        state.displays.last_error = format!("profile/configuration refused: {e}");
-        safe_layout(state);
+    let applied = validate(layout.clone(), &outputs).and_then(|l| apply(state, &l));
+    match applied {
+        Ok(()) => {
+            state.displays.sources = sources
+                .iter()
+                .filter_map(|(id, fields)| {
+                    let connector = outputs.iter().find(|o| &o.id == id)?.connector.clone();
+                    Some((
+                        connector,
+                        fields.iter().map(|(k, v)| (k.clone(), v.to_string())).collect(),
+                    ))
+                })
+                .collect();
+        }
+        Err(e) => {
+            // One bad tier must not take the whole desktop down: retry
+            // without the profile, then the safe layout.
+            tracing::warn!(error = %e, "resolved layout refused; retrying without profile");
+            let (fallback, _) = resolve_current(state, false, &seed);
+            if validate(fallback.clone(), &outputs)
+                .and_then(|l| apply(state, &l))
+                .is_err()
+            {
+                state.displays.last_error = format!("profile/configuration refused: {e}");
+                safe_layout(state);
+            }
+        }
     }
+    reconcile_lid(state);
 }
 
 // Identify's render elements are compositor-owned and expire without a client.
@@ -993,62 +1138,10 @@ fn lid_layout(outputs: &[Output], primary: &str, groups: &[Vec<String>]) -> Opti
     validate(l, outputs).ok()
 }
 
-fn merge_overrides(state: &Hyalo, layout: &mut Layout) {
-    merge_configs(&state.displays.outputs, layout, &state.displays.overrides);
-}
-fn merge_configs(outputs: &[Output], layout: &mut Layout, configs: &BTreeMap<String, OutputConfig>) {
-    for s in &mut layout.outputs {
-        let Some(o) = outputs.iter().find(|o| o.id == s.id) else {
-            continue;
-        };
-        let Some(c) = configs.get(&o.connector) else {
-            continue;
-        };
-        s.enabled = c.enabled;
-        s.scale = c.scale;
-        s.transform = c.transform.clone();
-        s.vrr = match c.vrr {
-            Vrr::Off => "off",
-            Vrr::On => "on",
-            Vrr::Fullscreen => "fullscreen",
-        }
-        .into();
-        if let Some((x, y)) = c.position {
-            s.x = x;
-            s.y = y;
-        }
-        if let Some((w, h, r)) = c.parsed_mode()
-            && let Some(m) = o
-                .modes
-                .iter()
-                .find(|m| m.width == w && m.height == h && r.is_none_or(|r| r == m.refresh_mhz))
-        {
-            s.mode = m.id.clone();
-        }
-    }
-    if !layout.outputs.iter().any(|s| s.id == layout.primary && s.enabled) {
-        layout.primary = layout
-            .outputs
-            .iter()
-            .find(|s| s.enabled)
-            .map(|s| s.id.clone())
-            .unwrap_or_default();
-    }
-}
-fn check_overrides(state: &Hyalo, layout: &Layout) -> std::result::Result<(), String> {
-    let mut constrained = layout.clone();
-    merge_overrides(state, &mut constrained);
-    if constrained != *layout {
-        Err("layout conflicts with explicit compositor configuration; edit the override first".into())
-    } else {
-        Ok(())
-    }
-}
 /// Existing config reloads cannot bypass a preview or apply half a display layout.
-pub fn config_changed(state: &mut Hyalo, overrides: BTreeMap<String, OutputConfig>) {
+/// The new choices are already in `state.display_choices` (config::reload).
+pub fn config_changed(state: &mut Hyalo) {
     rollback(state, "configuration reloaded");
-    state.displays.overrides = overrides;
-    state.displays.legacy = state.config.outputs.clone();
     if state.displays.ready {
         restore_profile(state);
     }
@@ -1061,6 +1154,9 @@ pub fn legacy_apply(state: &mut Hyalo, name: &str, cfg: &OutputConfig) -> std::r
     mutation_allowed(state).map_err(|e| e.to_string())?;
     if state.displays.lease.is_some() {
         return Err("confirm or cancel Display1 preview first".into());
+    }
+    if state.displays.lid_before.is_some() {
+        return Err("open the lid before editing the layout".into());
     }
     let before = current_layout(state);
     let mut layout = before.clone();
@@ -1088,7 +1184,11 @@ pub fn legacy_apply(state: &mut Hyalo, name: &str, cfg: &OutputConfig) -> std::r
         s.mode = o
             .modes
             .iter()
-            .find(|m| m.width == w && m.height == h && r.is_none_or(|r| r == m.refresh_mhz))
+            .filter(|m| m.width == w && m.height == h)
+            .min_by_key(|m| match r {
+                Some(r) => (m.refresh_mhz - r).abs(),
+                None => -m.refresh_mhz,
+            })
             .ok_or("mode not advertised")?
             .id
             .clone();
@@ -1101,8 +1201,21 @@ pub fn legacy_apply(state: &mut Hyalo, name: &str, cfg: &OutputConfig) -> std::r
             .map(|s| s.id.clone())
             .unwrap_or_default();
     }
-    let layout = validate(layout, &state.displays.outputs)?;
-    check_overrides(state, &layout)?;
+    let layout = match validate(layout.clone(), &state.displays.outputs) {
+        Ok(l) => l,
+        Err(_) => {
+            // A scale/mode increase can overlap neighbours at their old
+            // positions: reflow instead of refusing the change outright.
+            let mut reflowed = layout;
+            let followers: BTreeSet<String> = reflowed
+                .mirror_groups
+                .iter()
+                .flat_map(|g| g.iter().skip(1).cloned())
+                .collect();
+            crate::display::model::reflow(&state.displays.outputs, &mut reflowed, &followers);
+            validate(reflowed, &state.displays.outputs)?
+        }
+    };
     match apply(state, &layout) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -1126,50 +1239,44 @@ fn force_redraw(state: &mut Hyalo) {
     state.queue_redraw(None);
 }
 
-/// Validate the fully merged configuration before a settings patch reaches disk.
-pub fn validate_config(state: &Hyalo, configs: &BTreeMap<String, OutputConfig>) -> std::result::Result<(), String> {
+/// Validate proposed output choices before a settings patch reaches disk or
+/// a reload applies: an explicitly configured mode the connected display
+/// does not advertise is an error the user should hear about, and the
+/// resolved layout must be a legal desktop.
+pub fn validate_config(state: &Hyalo, choices: &DisplayChoices) -> std::result::Result<(), String> {
     if !state.displays.ready {
         return Ok(());
     }
     if preview_pending(state) {
         return Err("confirm or cancel Display1 preview first".into());
     }
-    let mut layout = current_layout(state);
-    for s in &mut layout.outputs {
-        let o = state.displays.outputs.iter().find(|o| o.id == s.id).unwrap();
-        let Some(c) = configs.get(&o.connector) else { continue };
-        s.enabled = c.enabled;
-        s.scale = c.scale;
-        s.transform = c.transform.clone();
-        s.vrr = match c.vrr {
-            Vrr::Off => "off",
-            Vrr::On => "on",
-            Vrr::Fullscreen => "fullscreen",
-        }
-        .into();
-        if let Some((x, y)) = c.position {
-            s.x = x;
-            s.y = y;
-        }
-        if let Some((w, h, r)) = c.parsed_mode() {
-            s.mode = o
-                .modes
-                .iter()
-                .find(|m| m.width == w && m.height == h && r.is_none_or(|r| r == m.refresh_mhz))
-                .ok_or("configured mode is not advertised")?
-                .id
-                .clone();
+    for layer in [&choices.settings, &choices.user] {
+        for (connector, choice) in layer {
+            let Some((w, h, r)) = choice.mode else { continue };
+            let Some(o) = state.displays.outputs.iter().find(|o| &o.connector == connector) else {
+                continue;
+            };
+            if !o.modes.iter().any(|m| {
+                m.width == w && m.height == h && r.is_none_or(|r| (m.refresh_mhz - r).abs() <= 500)
+            }) {
+                return Err(format!(
+                    "outputs.{connector}.mode: {w}x{h} is not advertised by this display"
+                ));
+            }
         }
     }
-    if !layout.outputs.iter().any(|s| s.id == layout.primary && s.enabled) {
-        layout.primary = layout
-            .outputs
-            .iter()
-            .find(|s| s.enabled)
-            .map(|s| s.id.clone())
-            .unwrap_or_default();
-    }
-    validate(layout, &state.displays.outputs).map(|_| ())
+    let outputs = &state.displays.outputs;
+    let profile = state.displays.profiles.recall_locked(outputs);
+    let (layout, _) = resolve_seeded(
+        outputs,
+        profile.as_ref(),
+        &state.displays.profiles.displays,
+        &choices.settings,
+        &choices.user,
+        &choices.shipped,
+        &state.displays.seed,
+    );
+    validate(layout, outputs).map(|_| ())
 }
 
 pub fn before_reload(state: &mut Hyalo) {
@@ -1206,12 +1313,25 @@ fn transaction<T, E>(
     }
 }
 
+/// Per-connector field provenance from the last resolve, for IPC.
+pub fn sources(state: &Hyalo) -> &BTreeMap<String, BTreeMap<String, String>> {
+    &state.displays.sources
+}
+
 pub fn owns_profile(state: &Hyalo) -> bool {
     state.displays.profiles.recall(&state.displays.outputs).is_some()
 }
 
 /// Coalesce compositor events into one reconciliation after the current mutation.
 /// No periodic inventory walk or wakeup exists when there is no event or lease.
+/// A connector connected/disconnected/changed: restore must run even when
+/// the topology fingerprint ends up identical (same TV replugged quickly),
+/// or the backend's first-frame auto values would stand over user choices.
+pub fn hotplug(state: &mut Hyalo) {
+    state.displays.reconcile_needed = true;
+    changed(state);
+}
+
 pub fn changed(state: &mut Hyalo) {
     if !state.displays.ready || state.displays.applying || state.displays.notifying || state.displays.event_queued {
         return;
@@ -1401,5 +1521,40 @@ mod tests {
         assert_eq!(edid_key(&[]), "");
         assert_eq!(edid_key(&[1, 2, 3]), edid_key(&[1, 2, 3]));
         assert_ne!(edid_key(&[1, 2, 3]), edid_key(&[1, 2, 4]));
+    }
+    #[test]
+    fn preview_does_not_wait_for_a_dpms_off_output() {
+        let mut outputs = vec![
+            model::tests::output("a", false, 100, 100),
+            model::tests::output("b", false, 100, 100),
+            model::tests::output("c", false, 100, 100),
+        ];
+        outputs[1].powered = false; // enabled but DPMS-off: draws nothing
+        outputs[2].enabled = false; // disabled: the preview enabling it powers it up
+        outputs[2].powered = false;
+        let setting = |id: &str| Setting {
+            id: id.into(),
+            enabled: true,
+            mode: "100x100@60000".into(),
+            scale: 1.0,
+            transform: "normal".into(),
+            x: 0,
+            y: 0,
+            vrr: "off".into(),
+        };
+        let layout = Layout {
+            primary: "a".into(),
+            outputs: vec![setting("a"), setting("b"), setting("c")],
+            mirror_groups: Vec::new(),
+        };
+        assert_eq!(waiting_for(&layout, &outputs), BTreeSet::from(["a".into(), "c".into()]));
+        // All enabled outputs DPMS-off: nothing to wait for, the lease activates at once.
+        outputs[0].powered = false;
+        let layout = Layout {
+            primary: "a".into(),
+            outputs: vec![setting("a"), setting("b")],
+            mirror_groups: Vec::new(),
+        };
+        assert!(waiting_for(&layout, &outputs).is_empty());
     }
 }

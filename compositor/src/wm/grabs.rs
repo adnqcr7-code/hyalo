@@ -168,7 +168,9 @@ impl Hyalo {
     /// maximized window, whose box is not the user's to drag.
     pub fn start_window_grab(&mut self, id: WindowId, kind: Kind, start_data: PointerGrabStartData<Hyalo>, button: u32) {
         let Some(m) = self.wm.get(id) else { return };
-        if m.fullscreen != Fullscreen::None || self.wm.grab.is_some() {
+        // Only a window on screen can be carried: a minimized one, or one on a hidden
+        // workspace, asking to move (a stale serial, a client guessing) gets nothing.
+        if m.fullscreen != Fullscreen::None || self.wm.grab.is_some() || self.wm.is_hidden(m) || !self.wm.is_visible(m.workspace) {
             return;
         }
         let tiled = !m.floating;
@@ -188,6 +190,46 @@ impl Hyalo {
         let pointer = self.seat.get_pointer().unwrap();
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         pointer.set_grab(self, WindowGrab { start_data, button, last }, serial, smithay::input::pointer::Focus::Clear);
+    }
+
+    /// Ends the grab in progress WITHOUT settling it where the pointer is: the window
+    /// stays where the model has it. For when the window stops being carryable mid-drag —
+    /// minimized, its workspace switched away, destroyed, tiled/floated/fullscreened by
+    /// keyboard, its output unplugged. Uncancelled, the hidden window was mapped back
+    /// over whatever replaced it and followed the pointer, and letting go focused (and
+    /// unminimized) it, undoing what the user just did; destroyed, the grab stayed taken
+    /// until the button was released, refusing every new grab. A resize already applied
+    /// to the layout stays applied — cancelling stops the drag, it does not rewind it.
+    pub fn cancel_grab(&mut self) {
+        let Some(g) = self.wm.grab.take() else { return };
+        // As in `grab_released`: a resized tile stays held by its side until its client
+        // draws the size it was given.
+        self.wm.resize_from.clear();
+        self.wm.resize_anchors.retain(|id, _| {
+            self.wm.windows.iter().any(|m| m.id == *id && super::awaits_configure(&m.window) && m.window.geometry().size != m.rect.size)
+        });
+        if let (Kind::Resize(_), Some(t)) = (g.kind, self.wm.get(g.id).and_then(|m| m.window.toplevel().cloned())) {
+            t.with_pending_state(|s| s.states.unset(xdg_toplevel::State::Resizing));
+            t.send_pending_configure();
+        }
+        // Taking `wm.grab` first is what makes this a cancel and not a drop: unsetting
+        // the pointer grab runs `WindowGrab::unset`, which queues `grab_released` — and
+        // that finds no grab and settles nothing. The window is put back where the model
+        // has it by the caller's arrange/sync (every caller does one).
+        let pointer = self.seat.get_pointer().unwrap();
+        pointer.unset_grab(self, smithay::utils::SERIAL_COUNTER.next_serial(), smithay::backend::input::InputTime::now());
+        self.queue_redraw(None);
+    }
+
+    /// The workspace a window dropped on `output` lands on: the special one shown over
+    /// it, if any — the scratchpad is opened to be filled, as `window_created` has it —
+    /// else the one it shows. Dropped on the regular workspace under a shown scratchpad,
+    /// the window landed underneath it and was focused there, invisible.
+    fn drop_workspace(&mut self, output: &str) -> i32 {
+        match self.wm.special_shown.get(output).copied() {
+            Some(s) => s,
+            None => self.active_workspace(output),
+        }
     }
 
     /// The edges a Super+right-drag resizes: those of the window's quarter the pointer is in.
@@ -353,12 +395,14 @@ impl Hyalo {
             t.send_pending_configure();
         }
         let target_output = self.space.output_under(location).next().cloned();
+        let target_name = target_output.as_ref().map(|o| o.name());
         match (g.kind, g.tiled) {
             (Kind::Move, false) => {
                 let dropped = Rectangle::new((g.initial.loc.to_f64() + (location - start)).to_i32_round(), g.initial.size);
-                // Onto another output: onto the workspace it shows there.
+                // Onto another output: onto the workspace it shows there — the scratchpad
+                // over it, when one is shown (`drop_workspace`).
                 if let Some(o) = target_output {
-                    let to_ws = self.active_workspace(&o.name());
+                    let to_ws = self.drop_workspace(&o.name());
                     let og = self.space.output_geometry(&o).unwrap_or_default();
                     // Held inside, but only as far as its header: a window may hang off the
                     // sides and the bottom while dragged, never off the top of the area.
@@ -415,9 +459,10 @@ impl Hyalo {
                         self.arrange_workspace(tws);
                     }
                     None => {
-                        // Onto another output's empty space: to its workspace.
+                        // Onto empty space: to the workspace shown there — the scratchpad
+                        // over it, when one is shown (`drop_workspace`), not underneath it.
                         if let Some(o) = target_output {
-                            let to_ws = self.active_workspace(&o.name());
+                            let to_ws = self.drop_workspace(&o.name());
                             if to_ws != from_ws {
                                 self.move_to_workspace(g.id, to_ws, false);
                             }
@@ -435,6 +480,10 @@ impl Hyalo {
         }
         self.prune_workspaces();
         self.sync_space();
+        // The window under the pointer is not necessarily the one that was carried.
+        if let Some(o) = &target_name {
+            self.refresh_pointer_focus_on(o);
+        }
     }
 }
 

@@ -257,6 +257,11 @@ impl Hyalo {
         if !self.wm.get(id).is_some_and(|m| m.mapped) {
             return;
         }
+        // Minimized: the rule still applies — look, float-or-tile, which workspace — but
+        // silently and without entering any layout (`move_to_workspace` and `set_floating`
+        // keep a minimized window out of layouts; it joins one when restored). Following
+        // it would unminimize and focus a window the user put away, for renaming itself.
+        let hidden = self.wm.get(id).is_some_and(|m| self.wm.is_hidden(m));
         let fx = self.new_rule_effects(id, true);
         if fx.is_empty() {
             return;
@@ -264,7 +269,7 @@ impl Hyalo {
         if let Some(w) = &fx.workspace {
             let output = self.focused_output().map(|o| o.name()).unwrap_or_default();
             let ws = self.rule_workspace(w, &output);
-            self.move_to_workspace(id, ws, !fx.silent);
+            self.move_to_workspace(id, ws, !fx.silent && !hidden);
         }
         self.apply_look(id, &fx);
         if fx.title_bar.is_some()

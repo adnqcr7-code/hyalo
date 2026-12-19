@@ -63,9 +63,6 @@ fn main() {
         return;
     }
 
-    init_logging();
-    crash::install_panic_hook();
-
     let winit = match args.iter().find(|a| *a == "--winit" || *a == "--tty").map(String::as_str) {
         Some("--winit") => true,
         Some(_) => false,
@@ -77,6 +74,15 @@ fn main() {
         .position(|a| a == "-c" || a == "--command")
         .and_then(|i| args.get(i + 1).cloned());
     let session = args.iter().any(|a| a == "--session");
+
+    // Safety: genuinely single-threaded here — logging, backends and every thread
+    // this process spawns come after this, and the host environment has just been
+    // read for the winit decision above. (WAYLAND_DISPLAY cannot join it: the socket
+    // name does not exist until Hyalo::new binds it — see publish_session_env.)
+    unsafe { std::env::set_var("XDG_SESSION_TYPE", "wayland") };
+
+    init_logging();
+    crash::install_panic_hook();
 
     if let Err(err) = run(winit, session, command) {
         tracing::error!("{err}");
@@ -122,6 +128,7 @@ fn run(winit: bool, session: bool, command: Option<String>) -> Result<(), Box<dy
             backend::Backend::Winit(backend),
             config,
         );
+        publish_session_env(&state);
         backend::winit::init(&mut state, &loop_handle, source)?;
         control::init(&mut event_loop);
         state.idle.nested = true;
@@ -136,6 +143,7 @@ fn run(winit: bool, session: bool, command: Option<String>) -> Result<(), Box<dy
             backend::Backend::Tty(backend),
             config,
         );
+        publish_session_env(&state);
         backend::tty::init(&mut state)?;
         control::init(&mut event_loop);
         start(&mut state, session, command);
@@ -145,15 +153,28 @@ fn run(winit: bool, session: bool, command: Option<String>) -> Result<(), Box<dy
     Ok(())
 }
 
-/// Once the backend is up: the environment children inherit, IPC, the config watcher, and
-/// the commands that start the desktop.
-fn start(state: &mut Hyalo, session: bool, command: Option<String>) {
-    // Safety: still single-threaded here; nothing else reads the environment concurrently.
+/// The environment children inherit: our socket, and no DISPLAY until Xwayland
+/// claims one (xwayland.rs sets it). Called the moment Hyalo::new has bound the
+/// socket — before backend init, IPC, the config watcher, Xwayland and autostart
+/// spawn anything of ours.
+///
+/// Safety, honestly: this is the earliest point the socket name exists, but it is
+/// NOT provably single-threaded — backend construction (winit/EGL, or libseat/
+/// libinput/DRM) has already run and C libraries may hold threads that could read
+/// the environment concurrently, which edition 2024 makes unsound in principle
+/// (bug report S11). Nothing we spawn reads it yet. Removing the residual risk
+/// means not mutating the process environment at all: bind the socket before the
+/// backend is constructed (state.rs) or pass these variables per child in spawn().
+fn publish_session_env(state: &Hyalo) {
     unsafe {
         std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
-        std::env::set_var("XDG_SESSION_TYPE", "wayland");
         std::env::remove_var("DISPLAY");
     }
+}
+
+/// Once the backend is up: IPC, the config watcher, and the commands that start
+/// the desktop. (The session environment was published earlier, in run().)
+fn start(state: &mut Hyalo, session: bool, command: Option<String>) {
     // Before the autostart: `uwsm finalize` exports DISPLAY to the session's services.
     xwayland::start(state);
     tracing::info!(socket = ?state.socket_name, "listening");

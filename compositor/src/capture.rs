@@ -163,9 +163,13 @@ impl ImageCopyCaptureHandler for Hyalo {
 
     // ⚠️ A `Session` STOPS the client's session when it is dropped (Smithay's `Drop`): it is
     // held here until the client destroys it, or every capture is answered "stopped" before a
-    // frame is even asked for (measured, 2026-10-01).
+    // frame is even asked for (measured, 2026-10-01). Capped: a client opening sessions
+    // forever must not grow this without limit (#5) — past the cap the new session is
+    // dropped at once, which tells its client "stopped".
     fn new_session(&mut self, session: Session) {
-        self.capture_sessions.push(session);
+        if self.capture_sessions.len() < MAX_SESSIONS {
+            self.capture_sessions.push(session);
+        }
     }
 
     fn session_destroyed(&mut self, session: SessionRef) {
@@ -185,12 +189,25 @@ impl ImageCopyCaptureHandler for Hyalo {
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
         let delivered = session.user_data().get::<Delivered>().is_some_and(|d| d.0.get());
         if delivered {
+            // One pending frame per session, replaced not queued, and a global cap
+            // (#5): 100k queued frames used to mean 100k redraws in one repaint. The
+            // replaced frame drops, which fails it — the client asks again if it cares.
+            self.capture_pending.retain(|(s, _)| s != session);
+            if self.capture_pending.len() >= MAX_PENDING {
+                frame.fail(CaptureFailureReason::Unknown);
+                return;
+            }
             self.capture_pending.push((session.clone(), frame));
         } else {
             self.capture_now(session, frame);
         }
     }
 }
+
+/// Capture sessions held at once, and frames waiting at once, across every client:
+/// the shell's thumbnails and a portal share need a handful (#5).
+const MAX_SESSIONS: usize = 128;
+const MAX_PENDING: usize = 64;
 
 /// The session has had its first frame (`frame` above).
 #[derive(Default)]
@@ -274,8 +291,13 @@ impl Hyalo {
         if let Some(d) = session.user_data().get::<Delivered>() {
             d.0.set(true);
         }
-        // Nothing of the session leaves it while it is locked (lock.rs).
-        if self.lock.is_locked() {
+        // Nothing of the session leaves it while it is locked (lock.rs), nor after
+        // screenshot consent is revoked: re-checked per frame, not only at bind
+        // (sandbox.rs), so an already-bound share stops too.
+        let consented = session
+            .client()
+            .is_some_and(|c| crate::sandbox::capture_allowed(&c, &self.consent));
+        if !consented || self.lock.is_locked() {
             frame.fail(CaptureFailureReason::Unknown);
             return;
         }

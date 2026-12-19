@@ -150,12 +150,12 @@ impl ScrimPx {
 /// times the opacity of its most opaque shape (it forms with them).
 pub fn scrims_for(surface: &WlSurface, location: Point<i32, Physical>, scale: Scale<f64>, now: std::time::Instant) -> Vec<ScrimPx> {
     let Some(current) = material::presented(surface, now) else { return Vec::new() };
-    scrims_of(&current.state, location, scale)
+    scrims_of(&current.state, location.to_f64(), scale)
 }
 
 /// The veils and shadows of one material, wherever it comes from: a client's (`scrims_for`), or
 /// one Hyalo paints itself (the window controls' glass, render/controls.rs).
-pub fn scrims_of(m: &material::MaterialState, location: Point<i32, Physical>, scale: Scale<f64>) -> Vec<ScrimPx> {
+pub fn scrims_of(m: &material::MaterialState, location: Point<f64, Physical>, scale: Scale<f64>) -> Vec<ScrimPx> {
     let mut out: Vec<ScrimPx> = Vec::new();
     for unit in m.veil_units() {
         let opacity = unit.members.iter().map(|&i| m.shapes[i].opacity).fold(0.0, f64::max);
@@ -164,7 +164,7 @@ pub fn scrims_of(m: &material::MaterialState, location: Point<i32, Physical>, sc
             continue;
         }
         let [x, y, w, h] = unit.core;
-        let o = location.to_f64();
+        let o = location;
         out.push(ScrimPx {
             core: [o.x + x * scale.x, o.y + y * scale.y, w * scale.x, h * scale.y],
             falloff: unit.falloff * scale.x,
@@ -177,7 +177,7 @@ pub fn scrims_of(m: &material::MaterialState, location: Point<i32, Physical>, sc
     }
     // Each pane's own shadow (set_shadow), outside the glass.
     if m.glass.is_some() {
-        let o = location.to_f64();
+        let o = location;
         for s in &m.shapes {
             let Some(law) = s.shadow else { continue };
             // What of the pane shows: its clip, where it has one.
@@ -225,15 +225,20 @@ pub struct ScrimElement {
     scrims: Vec<ScrimPx>,
 }
 
-/// The element's id, and what it last drew: its counter moves when that changes.
+/// The ids and commits for what it has drawn (render/memo.rs).
 #[derive(Default)]
-struct ScrimMemo(RefCell<Option<(Id, CommitCounter, Vec<ScrimPx>)>>);
+struct ScrimMemo(RefCell<super::memo::Memo<Vec<ScrimPx>>>);
 
 impl ScrimElement {
     /// The element drawing `scrims` (from `scrims_for`) on an output of `output_size`; none
     /// when there is nothing to draw. `memo` keeps its id and what it last drew: the surface's
     /// data for one surface's veils, the output's for the chrome's floor.
     pub fn new(memo: &UserDataMap, mut scrims: Vec<ScrimPx>, output_size: Size<i32, Physical>) -> Option<Self> {
+        // A veil whose numbers are not finite draws nothing and would churn
+        // the memo (NaN is never equal to itself): dropped alone (#18).
+        scrims.retain(|s| {
+            s.core.iter().chain([&s.falloff, &s.alpha, &s.exponent, &s.radius, &s.sigma, &s.dy]).all(|v| v.is_finite())
+        });
         if scrims.is_empty() {
             return None;
         }
@@ -246,16 +251,14 @@ impl ScrimElement {
             reach = reach.merge(s.reach());
         }
         let geometry = reach.to_i32_up::<i32>().intersection(Rectangle::from_size(output_size))?;
-        let (id, commit) = {
-            let memo = memo.get_or_insert(ScrimMemo::default);
-            let mut memo = memo.0.borrow_mut();
-            let (id, mut commit, last) = memo.take().unwrap_or_else(|| (Id::new(), CommitCounter::default(), Vec::new()));
-            if last != scrims {
-                commit.increment();
-            }
-            *memo = Some((id.clone(), commit, scrims.clone()));
-            (id, commit)
-        };
+        // The key is the veils without their place on the output (relative to
+        // the element's corner): the same veils on two outputs are one
+        // variant, at two scales two stable ones (render/memo.rs).
+        let key: Vec<ScrimPx> = scrims
+            .iter()
+            .map(|s| ScrimPx { core: [s.core[0] - geometry.loc.x as f64, s.core[1] - geometry.loc.y as f64, s.core[2], s.core[3]], ..*s })
+            .collect();
+        let (id, commit) = memo.get_or_insert(ScrimMemo::default).0.borrow_mut().id_commit(key);
         Some(Self { id, commit, geometry, scrims })
     }
 
@@ -294,7 +297,8 @@ impl ScrimElement {
         frame.with_context(|gl| unsafe {
             // Safety: the EGL context outlives this frame, and its user data with it.
             let progs = glass_gl::programs(gl, &*user_data);
-            let p = &progs.scrim;
+            let Some(p) = &progs.scrim else { return };
+            let p = p.clone();
             let fb = glass_gl::fb_size(gl);
             gl.Enable(ffi::BLEND);
             gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA);

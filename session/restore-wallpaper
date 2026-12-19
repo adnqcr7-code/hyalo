@@ -10,9 +10,18 @@ default=/usr/share/veltrix/wallpaper.jpg
 saved=$(sed -n 's/.*"path" *: *"\([^"]*\)".*/\1/p' "${XDG_CONFIG_HOME:-$HOME/.config}/veltrix/wallpaper" 2>/dev/null)
 wp=$default
 [ -n "$saved" ] && [ -f "$saved" ] && wp=$saved
+# Neither the saved wallpaper nor the shipped default (which the veltrix package
+# provides, not this repo) is on disk: say so once instead of asking awww to set
+# a file that does not exist, twice.
+if [ ! -f "$wp" ]; then
+  echo "restore-wallpaper: no wallpaper at $wp; leaving the background as it is." >&2
+  exit 0
+fi
+command -v awww >/dev/null 2>&1 || { echo "restore-wallpaper: awww not found." >&2; exit 0; }
 i=0
 while [ $i -lt 30 ]; do
   awww query >/dev/null 2>&1 && break
   i=$((i + 1)); sleep 0.1
 done
-awww img "$wp" --transition-type none || awww img "$default" --transition-type none
+awww img "$wp" --transition-type none \
+  || { [ "$wp" != "$default" ] && [ -f "$default" ] && awww img "$default" --transition-type none; }

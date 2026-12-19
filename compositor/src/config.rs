@@ -10,7 +10,10 @@
 //!    order as Hyprland's `veltrix-*.lua` then `hyprland-user.lua`.
 //!
 //! A key a layer does not set keeps the value below it, so a new default reaches everybody
-//! who has not overridden it.
+//! who has not overridden it. One exception: `[outputs]` choices are resolved per field by
+//! the display resolver (display/model.rs `resolve`), where a Settings choice beats a hand
+//! edit and auto-detection fills whatever neither set — a shipped default never blocks auto,
+//! and nothing the user changed in Settings is silently overridden.
 //!
 //! The file is watched (a cheap mtime poll) and a change re-applies only what changed. Live
 //! changes go through IPC (`veltrix-hyalo msg`), never by rewriting a file: the 09-12 freeze
@@ -798,11 +801,195 @@ pub(crate) fn settings_layer() -> Option<PathBuf> {
     layer_paths().contains(&path).then_some(path)
 }
 
-/// Layers that the generated Display1 profiles may never silently replace.
-pub(crate) fn display_overrides() -> Result<BTreeMap<String, OutputConfig>, String> {
-    let settings = settings_layer();
-    let paths: Vec<_> = layer_paths().into_iter().filter(|p| Some(p) != settings.as_ref()).collect();
-    load_from(&paths).map(|c| c.outputs).map_err(|e|e.to_string())
+/// Which layer a config file is, for output choices. The merged `Config`
+/// loses provenance, and auto display settings need it per field: a shipped
+/// default must not block auto, and a Settings choice must beat a hand edit
+/// for outputs (the one place the layer order is reversed — what the user
+/// changed in Settings is never silently overridden).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayerRole {
+    Shipped,
+    Settings,
+    User,
+}
+
+pub(crate) fn layer_role(path: &Path) -> LayerRole {
+    if settings_layer().as_deref() == Some(path) {
+        LayerRole::Settings
+    } else if path == Path::new(SYSTEM_CONFIG) {
+        LayerRole::Shipped
+    } else {
+        LayerRole::User
+    }
+}
+
+/// Explicit per-output choices, per layer, `None` where a layer set nothing.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct DisplayChoices {
+    pub shipped: BTreeMap<String, crate::display::model::Choice>,
+    pub settings: BTreeMap<String, crate::display::model::Choice>,
+    pub user: BTreeMap<String, crate::display::model::Choice>,
+}
+
+impl DisplayChoices {
+    /// The winning explicit choice per field for one connector, before auto:
+    /// settings, then user, then shipped. Used where a single choice is
+    /// needed before the display resolver runs (first frame on hotplug).
+    pub fn merged(&self, connector: &str) -> crate::display::model::Choice {
+        self.merged_layers(connector, true)
+    }
+
+    /// Settings + user choices only: what the user actually chose, with no
+    /// shipped default mixed in. Auto fills the rest.
+    pub fn explicit(&self, connector: &str) -> crate::display::model::Choice {
+        self.merged_layers(connector, false)
+    }
+
+    fn merged_layers(
+        &self,
+        connector: &str,
+        include_shipped: bool,
+    ) -> crate::display::model::Choice {
+        let mut out = crate::display::model::Choice::default();
+        let layers: [&BTreeMap<String, crate::display::model::Choice>; 3] =
+            [&self.shipped, &self.user, &self.settings];
+        for (i, layer) in layers.into_iter().enumerate() {
+            if i == 0 && !include_shipped {
+                continue;
+            }
+            if let Some(c) = layer.get(connector) {
+                if c.enabled.is_some() {
+                    out.enabled = c.enabled;
+                }
+                if c.mode.is_some() {
+                    out.mode = c.mode;
+                }
+                if c.scale.is_some() {
+                    out.scale = c.scale;
+                }
+                if c.position.is_some() {
+                    out.position = c.position;
+                }
+                if c.transform.is_some() {
+                    out.transform = c.transform.clone();
+                }
+                if c.vrr.is_some() {
+                    out.vrr = c.vrr.clone();
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialOutput {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default, deserialize_with = "opt_number")]
+    scale: Option<f64>,
+    #[serde(default)]
+    position: Option<(i32, i32)>,
+    #[serde(default)]
+    transform: Option<String>,
+    #[serde(default)]
+    vrr: Option<Vrr>,
+}
+
+fn opt_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    Ok(Some(number(d)?))
+}
+
+fn choices_from_table(
+    layer: &toml::Table,
+) -> Result<BTreeMap<String, crate::display::model::Choice>, String> {
+    let mut out = BTreeMap::new();
+    let Some(outputs) = layer.get("outputs") else {
+        return Ok(out);
+    };
+    let outputs = outputs
+        .as_table()
+        .ok_or("outputs: not a table")?;
+    for (name, value) in outputs {
+        let partial: PartialOutput = value
+            .clone()
+            .try_into()
+            .map_err(|e: toml::de::Error| format!("outputs.{name}: {e}"))?;
+        let mode = match partial.mode.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(m) => Some(
+                OutputConfig {
+                    mode: m.into(),
+                    ..Default::default()
+                }
+                .parsed_mode()
+                .ok_or_else(|| format!("outputs.{name}.mode: cannot read {m:?}"))?,
+            ),
+        };
+        if let Some(scale) = partial.scale
+            && !(0.25..=4.0).contains(&scale)
+        {
+            return Err(format!("outputs.{name}.scale: {scale} is outside 0.25..4"));
+        }
+        let transform = match partial.transform.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(t) => {
+                let probe = OutputConfig {
+                    transform: t.into(),
+                    ..Default::default()
+                };
+                if probe.parsed_transform().is_none() {
+                    return Err(format!("outputs.{name}.transform: unknown {t:?}"));
+                }
+                Some(t.to_string())
+            }
+        };
+        out.insert(
+            name.clone(),
+            crate::display::model::Choice {
+                enabled: partial.enabled,
+                mode,
+                scale: partial.scale,
+                position: partial.position,
+                transform,
+                vrr: partial.vrr.map(|v| match v {
+                    Vrr::Off => "off".to_string(),
+                    Vrr::On => "on".to_string(),
+                    Vrr::Fullscreen => "fullscreen".to_string(),
+                }),
+            },
+        );
+    }
+    Ok(out)
+}
+
+pub(crate) fn choices_from_layers(
+    layers: &[(LayerRole, toml::Table)],
+) -> Result<DisplayChoices, String> {
+    let mut choices = DisplayChoices::default();
+    for (role, layer) in layers {
+        let parsed = choices_from_table(layer)?;
+        match role {
+            LayerRole::Shipped => choices.shipped = parsed,
+            LayerRole::Settings => choices.settings = parsed,
+            LayerRole::User => choices.user = parsed,
+        }
+    }
+    Ok(choices)
+}
+
+/// Read the explicit output choices from the layer files as they are now.
+pub fn display_choices() -> Result<DisplayChoices, String> {
+    let mut layers = Vec::new();
+    for path in layer_paths() {
+        if let Some(table) = read_layer(&path).map_err(|e| e.to_string())? {
+            layers.push((layer_role(&path), table));
+        }
+    }
+    choices_from_layers(&layers)
 }
 
 fn read_layer(path: &Path) -> Result<Option<toml::Table>, ConfigError> {
@@ -900,19 +1087,25 @@ pub fn load() -> Result<Config, ConfigError> {
     load_from(&layer_paths())
 }
 
-/// Each layer's modification time: the watcher compares these.
-pub fn stamps() -> Vec<Option<SystemTime>> {
+/// Each layer's (modification time, length): the watcher compares these. The length
+/// is in it because a fix saved in the same mtime tick as the break is otherwise
+/// invisible (#30).
+pub fn stamps() -> Vec<Option<(SystemTime, u64)>> {
     layer_paths()
         .iter()
-        .map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok().map(|t| (t, m.len()))))
         .collect()
 }
 
 /// Re-reads the configuration and applies what changed. A file that does not load leaves the
 /// running configuration as it is.
 pub fn reload(state: &mut crate::Hyalo) -> Result<(), String> {
-    // Before reading: a write landing between the stamp and the read is read again next poll.
-    state.config_stamps = stamps();
+    // Stamped before reading, recorded only once the whole reload has applied: a
+    // write landing between the stamp and the read differs from the recorded stamp
+    // and is read again next poll, and a FAILED load keeps the last good stamps, so
+    // fixing the file — even in the same mtime tick — is retried instead of the
+    // broken config silently staying (#30). The watcher backs off between retries.
+    let stamps_before = stamps();
     let new = match load() {
         Ok(c) => c,
         Err(err) => {
@@ -922,9 +1115,14 @@ pub fn reload(state: &mut crate::Hyalo) -> Result<(), String> {
             return Err(message);
         }
     };
-    if state.config.outputs != new.outputs {
+    // Everything that can fail is read/checked BEFORE anything is applied: this used
+    // to re-read the display overrides after config/binds/rules were already live, so
+    // a failure there left a half-applied config with no broadcast (#30).
+    let choices = display_choices()?;
+    let choices_changed = choices != state.display_choices;
+    if choices_changed {
+        crate::display::validate_config(state, &choices)?;
         crate::display::before_reload(state);
-        crate::display::validate_config(state,&new.outputs)?;
     }
     let old = std::mem::replace(&mut state.config, new.clone());
     if old.input.keyboard != new.input.keyboard {
@@ -986,12 +1184,14 @@ pub fn reload(state: &mut crate::Hyalo) -> Result<(), String> {
         }
         state.wm.dirty_workspaces = true;
     }
-    if old.outputs != new.outputs {
-        let overrides = display_overrides()?;
-        crate::display::config_changed(state, overrides);
+    if choices_changed {
+        state.display_choices = choices.clone();
+        crate::display::config_changed(state);
     }
     crate::outputs::arrange(state);
     state.arrange_all();
+    state.config_stamps = stamps_before;
+    state.config_retry_after = None;
     crate::ipc::server::broadcast(state, &crate::ipc::Event::ConfigReloaded);
     crate::ipc::server::outputs_changed(state);
     tracing::info!("configuration reloaded");
@@ -1004,8 +1204,13 @@ pub fn watch(state: &mut crate::Hyalo) {
     use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
     let interval = std::time::Duration::from_secs(1);
     let _ = state.loop_handle.insert_source(Timer::from_duration(interval), move |_, _, state| {
-        if stamps() != state.config_stamps {
-            let _ = reload(state);
+        // A config that failed to load keeps differing from the last good stamps, so
+        // it is retried — but not every second: the error broadcast would spam every
+        // subscriber until the file is fixed (#30).
+        let retry_due = state.config_retry_after.is_none_or(|t| std::time::Instant::now() >= t);
+        if retry_due && stamps() != state.config_stamps && reload(state).is_err() {
+            state.config_retry_after =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
         }
         TimeoutAction::ToDuration(interval)
     });
@@ -1030,7 +1235,20 @@ pub fn apply_settings(state: &mut crate::Hyalo, patch: serde_json::Value) -> Res
     let serde_json::Value::Object(mut patch) = patch else {
         return Err("settings: the patch must be an object".into());
     };
-    if patch.contains_key("outputs") && crate::display::owns_profile(state) {
+    validate_settings_patch(&mut patch)?;
+    // Deleting an output choice (all-null leaves) is always allowed: it
+    // returns the field to the next tier/auto. Setting one while a profile
+    // owns the topology would silently do nothing, so that is refused.
+    fn all_null(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Null => true,
+            serde_json::Value::Object(o) => o.values().all(all_null),
+            _ => false,
+        }
+    }
+    if patch.get("outputs").is_some_and(|o| !all_null(o))
+        && crate::display::owns_profile(state)
+    {
         return Err("output profiles are owned by Display1; use Preview/Confirm".into());
     }
     if patch.contains_key("outputs") && crate::display::preview_pending(state) {
@@ -1052,19 +1270,130 @@ pub fn apply_settings(state: &mut crate::Hyalo, patch: serde_json::Value) -> Res
         return Ok(false);
     }
     let mut layers = Vec::new();
+    let mut role_layers = Vec::new();
     for p in layer_paths() {
         if p == path {
             layers.push(patched.clone());
-        } else {
-            layers.extend(read_layer(&p).map_err(|e| e.to_string())?);
+            role_layers.push((LayerRole::Settings, patched.clone()));
+        } else if let Some(table) = read_layer(&p).map_err(|e| e.to_string())? {
+            role_layers.push((layer_role(&p), table.clone()));
+            layers.push(table);
         }
     }
-    let proposed=from_layers(layers).map_err(|e| format!("settings refused: {e}"))?;
-    crate::display::validate_config(state,&proposed.outputs)?;
+    let _proposed=from_layers(layers).map_err(|e| format!("settings refused: {e}"))?;
+    let proposed_choices = choices_from_layers(&role_layers)?;
+    crate::display::validate_config(state,&proposed_choices)?;
     let body = toml::to_string(&patched).map_err(|e| e.to_string())?;
     write_atomically(&path, &format!("{SETTINGS_HEADER}\n{body}")).map_err(|e| format!("{}: {e}", path.display()))?;
     reload(state)?;
     Ok(true)
+}
+
+/// What a `settings` patch may touch (#6). The patch is persisted into the settings
+/// layer and reloaded, so an unrestricted one was persistence plus code execution at
+/// next login: `autostart` runs through `sh -c`, a bind can `spawn`. Settings and the
+/// shell legitimately patch appearance/input/idle/outputs (the config comments name
+/// them: AppearanceSync, Settings → Power/Accessibility, the recording widget,
+/// sessiond's cursor/idle); those sections are allowed whole, and unknown keys inside
+/// them are already refused by `deny_unknown_fields` when the proposed stack is
+/// checked in `apply_settings`, before anything is written. `autostart`, `binds`,
+/// `rules` and `xwayland` are the user's own file's business, never a patch's.
+/// Numerics a patch can set are clamped to sane ranges (blur passes were a bare u32:
+/// the protocol clamps to 8, the config did not).
+fn validate_settings_patch(patch: &mut serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    const ALLOWED: &[&str] = &[
+        "input", "outputs", "cursor", "layout", "workspaces", "idle", "render", "windows", "animations",
+    ];
+    for key in patch.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(format!(
+                "settings: {key:?} may not be patched (allowed: {}); autostart, binds and rules belong in hyalo.toml",
+                ALLOWED.join(", ")
+            ));
+        }
+    }
+    fn clamp(value: &mut serde_json::Value, lo: f64, hi: f64) {
+        // By leaf name, wherever the allowed sections put it: the names are unique
+        // enough (passes, opacity, repeat_rate…) that this cannot clamp a stranger.
+        match value {
+            serde_json::Value::Object(map) => {
+                for v in map.values_mut() {
+                    clamp(v, lo, hi);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for v in items {
+                    clamp(v, lo, hi);
+                }
+            }
+            serde_json::Value::Number(n) => {
+                if let Some(x) = n.as_f64()
+                    && (x < lo || x > hi)
+                {
+                    // Preserve integer-ness: the fields these leaves name are
+                    // mostly u32/i32, and a clamped 8.0 deserializes into
+                    // none of them — the whole patch was refused instead.
+                    *n = if n.is_i64() || n.is_u64() {
+                        serde_json::Number::from((x.clamp(lo, hi)).round() as i64)
+                    } else {
+                        serde_json::Number::from_f64(x.clamp(lo, hi)).unwrap_or_else(|| n.clone())
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    // (leaf name, low, high): durations and counts a slider could never mean.
+    const RANGES: &[(&str, f64, f64)] = &[
+        ("passes", 0.0, 8.0),
+        ("opacity", 0.0, 1.0),
+        ("size", 0.0, 256.0),
+        ("rounding", 0.0, 64.0),
+        ("repeat_delay", 0.0, 5_000.0),
+        ("repeat_rate", 0.0, 200.0),
+        ("screen_off", 0.0, 86_400.0),
+        ("lock", 0.0, 86_400.0),
+        ("suspend", 0.0, 86_400.0),
+        ("suspend_battery", 0.0, 86_400.0),
+        ("suspend_ac", 0.0, 86_400.0),
+        ("dim_before_off", 0.0, 3_600.0),
+        ("minimize", 0.0, 10_000.0),
+        ("open", 0.0, 10_000.0),
+        ("close", 0.0, 10_000.0),
+        ("fade", 0.0, 10_000.0),
+        ("workspace", 0.0, 10_000.0),
+        ("contrast", 0.0, 4.0),
+        ("brightness", 0.0, 4.0),
+        ("vibrancy", 0.0, 4.0),
+        ("vibrancy_darkness", 0.0, 4.0),
+        ("noise", 0.0, 1.0),
+        ("width", 0.0, 64.0),
+        ("angle", -360.0, 360.0),
+        ("power", 0.0, 8.0),
+        ("range", 0.0, 512.0),
+        ("offset", -512.0, 512.0),
+        ("scale", 0.25, 4.0),
+        ("position", -32_768.0, 32_768.0),
+    ];
+    fn clamp_named(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map.iter_mut() {
+                    if let Some(&(_, lo, hi)) = RANGES.iter().find(|(name, ..)| *name == k.as_str()) {
+                        clamp(v, lo, hi);
+                    } else {
+                        clamp_named(v);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(clamp_named),
+            _ => {}
+        }
+    }
+    for value in patch.values_mut() {
+        clamp_named(value);
+    }
+    Ok(())
 }
 
 const SETTINGS_HEADER: &str = "\
@@ -1198,6 +1527,32 @@ mod tests {
     }
 
     #[test]
+    fn output_choices_keep_provenance_per_field() {
+        // A mode-only entry must not invent a scale choice, and for outputs
+        // a Settings choice beats a hand edit (the resolver's order), even
+        // though the merged Config still layers user-last for everything else.
+        let shipped: toml::Table = "[outputs.Virtual-1]\nmode = \"1920x1080@60\"\n".parse().unwrap();
+        let settings: toml::Table = "[outputs.DP-1]\nscale = 1.25\n".parse().unwrap();
+        let user: toml::Table = "[outputs.DP-1]\nmode = \"2560x1440@144\"\nscale = 2\n".parse().unwrap();
+        let choices = choices_from_layers(&[
+            (LayerRole::Shipped, shipped),
+            (LayerRole::Settings, settings),
+            (LayerRole::User, user),
+        ])
+        .unwrap();
+        let dp = choices.explicit("DP-1");
+        assert_eq!(dp.scale, Some(1.25), "Settings wins for outputs");
+        assert_eq!(dp.mode, Some((2560, 1440, Some(144000))));
+        assert_eq!(dp.enabled, None, "unset stays unset, auto decides");
+        assert_eq!(choices.shipped["Virtual-1"].scale, None);
+        assert_eq!(choices.explicit("Virtual-1").mode, None, "shipped is not a user choice");
+        // Explicit scale = 1 is a choice, distinct from absent.
+        let user: toml::Table = "[outputs.DP-1]\nscale = 1\n".parse().unwrap();
+        let choices = choices_from_layers(&[(LayerRole::User, user)]).unwrap();
+        assert_eq!(choices.explicit("DP-1").scale, Some(1.0));
+    }
+
+    #[test]
     fn vrr_is_a_bool_or_fullscreen() {
         let d = tmpdir("vrr");
         let f = write(&d, "a.toml", "[outputs.A]\nvrr = false\n[outputs.B]\nvrr = true\n[outputs.C]\nvrr = \"fullscreen\"\n");
@@ -1270,6 +1625,50 @@ mod tests {
         assert!(c.input.keyboard.numlock);
         assert_eq!(c.outputs["DP-1"].scale, 1.0);
         assert_eq!(c.workspaces.mode_of(3), crate::wm::WorkspaceMode::Floating);
+    }
+
+    #[test]
+    fn a_settings_patch_cannot_persist_code_execution() {
+        let patch = |v: serde_json::Value| {
+            let serde_json::Value::Object(mut m) = v else { unreachable!() };
+            validate_settings_patch(&mut m).map(|()| serde_json::Value::Object(m))
+        };
+        // The #6 payloads: autostart and spawn binds are refused, as is any
+        // section Settings does not own.
+        assert!(patch(serde_json::json!({"autostart": ["evil"]})).is_err());
+        assert!(patch(serde_json::json!({"binds": {"Super+E": "spawn evil"}})).is_err());
+        assert!(patch(serde_json::json!({"rules": {"x": {}}})).is_err());
+        assert!(patch(serde_json::json!({"xwayland": {"enabled": false}})).is_err());
+        assert!(patch(serde_json::json!({"nonsense": {}})).is_err());
+        // What Settings/the shell/sessiond legitimately patch still passes.
+        assert!(patch(serde_json::json!({"input": {"keyboard": {"layout": "es"}}})).is_ok());
+        assert!(patch(serde_json::json!({"cursor": {"size": 24, "recorded": true}})).is_ok());
+        assert!(patch(serde_json::json!({"idle": {"lock": 600}})).is_ok());
+        assert!(patch(serde_json::json!({"windows": {"background": {"level": "tinted"}}})).is_ok());
+        assert!(patch(serde_json::json!({"outputs": {"DP-1": {"scale": 1.25}}})).is_ok());
+        assert!(patch(serde_json::json!({"animations": {"enabled": false}})).is_ok());
+        // Numerics are clamped, not trusted: blur passes to the protocol's 8.
+        let clamped = patch(serde_json::json!({
+            "windows": {"background": {"tinted": {"opacity": 9.0, "size": 6.0, "passes": 100000}}},
+            "input": {"keyboard": {"repeat_rate": 99999}},
+            "idle": {"lock": 99999999},
+        })).unwrap();
+        assert_eq!(clamped["windows"]["background"]["tinted"]["passes"], 8);
+        assert_eq!(clamped["windows"]["background"]["tinted"]["opacity"], 1.0);
+        assert_eq!(clamped["input"]["keyboard"]["repeat_rate"], 200);
+        assert_eq!(clamped["idle"]["lock"], 86400);
+        // And the clamped patch actually loads: integers stayed integers, so
+        // the u32/i32 fields accept them (a float here refused the patch).
+        let table: toml::Table = clamped
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), json_to_toml(v.clone()).unwrap()))
+            .collect();
+        assert!(from_layers(vec![table]).is_ok(), "clamped patch loads");
+        // In-range values are left exactly as sent (integers stay integers).
+        let kept = patch(serde_json::json!({"idle": {"lock": 600}})).unwrap();
+        assert_eq!(kept["idle"]["lock"], 600);
     }
 
     #[test]

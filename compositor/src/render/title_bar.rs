@@ -134,9 +134,14 @@ impl std::fmt::Debug for Raster {
 
 static NEXT_RASTER: AtomicU64 = AtomicU64::new(1);
 
-/// The last title rasterised for a window, kept on its surface with what it was made from.
+/// The titles rasterised for a window, kept on its surface with what each was
+/// made from: a few, so a window straddling two outputs at two scales does
+/// not re-rasterise with Pango on every frame of both (#32).
 #[derive(Default)]
-struct TitleMemo(RefCell<Option<(String, Option<Arc<Raster>>)>>);
+struct TitleMemo(RefCell<Vec<(String, Option<Arc<Raster>>)>>);
+
+/// Title variants kept: two scales, and room for a changed title.
+const KEEP_TITLES: usize = 4;
 
 /// `title` in `family` at `px` physical px, ellipsized to `max_w` px.
 fn rasterize(title: &str, family: &str, px: f64, max_w: i32) -> Option<Raster> {
@@ -183,7 +188,12 @@ fn title_raster(surface: &WlSurface, title: &str, family: &str, px: f64, max_w: 
     let key = format!("{family}\u{1}{px}\u{1}{max_w}\u{1}{title}");
     let cached = with_states(surface, |states| {
         let memo = states.data_map.get_or_insert(TitleMemo::default);
-        memo.0.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, r)| r.clone())
+        let mut memo = memo.0.borrow_mut();
+        let i = memo.iter().position(|(k, _)| *k == key)?;
+        let entry = memo.remove(i);
+        let raster = entry.1.clone();
+        memo.push(entry);
+        Some(raster)
     });
     if let Some(r) = cached {
         return r;
@@ -193,7 +203,12 @@ fn title_raster(surface: &WlSurface, title: &str, family: &str, px: f64, max_w: 
         tracing::warn!(%family, "the title could not be rasterised");
     }
     with_states(surface, |states| {
-        *states.data_map.get_or_insert(TitleMemo::default).0.borrow_mut() = Some((key, raster.clone()));
+        let memo = states.data_map.get_or_insert(TitleMemo::default);
+        let mut memo = memo.0.borrow_mut();
+        memo.push((key, raster.clone()));
+        if memo.len() > KEEP_TITLES {
+            memo.remove(0);
+        }
     });
     raster
 }
@@ -304,9 +319,10 @@ pub struct TitleBarElement {
     active: bool,
 }
 
-/// The element's id and what it last drew, kept on the window's surface.
+/// The ids and commits for what it has drawn, kept on the window's surface
+/// (render/memo.rs).
 #[derive(Default)]
-struct BarMemo(RefCell<Option<(Id, CommitCounter, String)>>);
+struct BarMemo(RefCell<super::memo::Memo<String>>);
 
 impl TitleBarElement {
     /// The bar over the client whose box is `geo` (output px). `client` is the client's texture
@@ -351,23 +367,21 @@ impl TitleBarElement {
             let at = Rectangle::new((x, y).into(), (r.w, r.h).into());
             (r, at)
         });
+        // The drawing without its place: sizes, scale and state, so the same
+        // bar on two outputs is one variant and at two scales two stable
+        // ones (render/memo.rs).
         let key = format!(
-            "{bar_rect:?} {frame:?} {radius} {exponent} {} {:?} {} {:?} {client_commit:?} {}",
+            "{:?} {:?} {s} {radius} {exponent} {} {:?} {} {:?} {client_commit:?} {}",
+            bar_rect.size,
+            frame.size,
             bar.active,
-            bar.controls,
+            bar.controls.as_ref().map(|(r, c)| (r.size, c)),
             bar.controls_apart,
-            title.as_ref().map(|(r, at)| (r.id, *at)),
+            title.as_ref().map(|(r, at)| (r.id, at.size)),
             client.is_some(),
         );
         let (id, commit) = with_states(surface, |states| {
-            let memo = states.data_map.get_or_insert(BarMemo::default);
-            let mut memo = memo.0.borrow_mut();
-            let entry = memo.get_or_insert_with(|| (Id::new(), CommitCounter::default(), key.clone()));
-            if entry.2 != key {
-                entry.1.increment();
-                entry.2 = key;
-            }
-            (entry.0.clone(), entry.1)
+            states.data_map.get_or_insert(BarMemo::default).0.borrow_mut().id_commit(key)
         });
         Self {
             id,
@@ -413,8 +427,8 @@ impl TitleBarElement {
                 &[],
             );
             // 2. Averaged into one texel; the frame's own target back.
-            frame.with_context(|gl| unsafe { end_sampling(gl, &*user_data, saved) })?;
-            have_avg = drawn.is_ok();
+            let averaged = frame.with_context(|gl| unsafe { end_sampling(gl, &*user_data, saved) })?;
+            have_avg = drawn.is_ok() && averaged;
         }
         // 3. The bar.
         let off = (dst.loc.x - self.geometry.loc.x) as f64;
@@ -427,11 +441,12 @@ impl TitleBarElement {
             let progs = glass_gl::programs(gl, ud);
             let tb = gl_objects(gl, ud);
             let fb = glass_gl::fb_size(gl);
+            let Some(p) = &tb.bar else { return };
+            let p = p.clone();
             let title_tex = self.title.as_ref().map(|(r, _)| tb.title_texture(gl, r));
             gl.Enable(ffi::BLEND);
             gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA);
             gl.BindBuffer(ffi::ARRAY_BUFFER, progs.vbo);
-            let p = &tb.bar;
             gl.UseProgram(p.id);
             gl.EnableVertexAttribArray(p.pos);
             gl.VertexAttribPointer(p.pos, 2, ffi::FLOAT, ffi::FALSE, 0, std::ptr::null());
@@ -471,7 +486,7 @@ impl TitleBarElement {
                     gl.Uniform4f(p.loc(gl, c"rect"), r[0], r[1], r[2], r[3]);
                     gl.Uniform3f(p.loc(gl, c"glyphs"), glyphs[0], glyphs[1], glyphs[2]);
                     gl.Uniform1f(p.loc(gl, c"count"), count);
-                    super::controls::set_geometry(gl, p);
+                    super::controls::set_geometry(gl, &p);
                     gl.Uniform1f(p.loc(gl, c"hover"), c.hover.map_or(-1.0, |h| h as f32));
                     gl.Uniform1f(p.loc(gl, c"pressed"), if c.pressed { 1.0 } else { 0.0 });
                 }
@@ -533,8 +548,10 @@ impl<R: HyaloRenderer> RenderElement<R> for TitleBarElement {
 /// What the title bars need in one GL context (its user data): the two programs, the sample
 /// target and its one-texel average, and the titles' textures.
 struct TitleBarGl {
-    average: Program,
-    bar: Program,
+    // None where the driver would not compile it: no bar, or a bar of the
+    // fallback colour, and the session goes on (S3).
+    average: Option<Program>,
+    bar: Option<Program>,
     /// SAMPLES × SAMPLES: texture, framebuffer.
     strip: (u32, u32),
     /// 1 × 1: texture, framebuffer.
@@ -571,8 +588,8 @@ impl TitleBarGl {
     unsafe fn new(gl: &ffi::Gles2) -> Self {
         unsafe {
             Self {
-                average: glass_gl::compile(gl, glass_gl::VS_PASS, FS_AVERAGE),
-                bar: glass_gl::compile(gl, glass_gl::VS_FINAL, FS_BAR),
+                average: glass_gl::compile(gl, "title bar average", glass_gl::VS_PASS, FS_AVERAGE),
+                bar: glass_gl::compile(gl, "title bar", glass_gl::VS_FINAL, FS_BAR),
                 strip: target(gl, SAMPLES, SAMPLES),
                 avg: target(gl, 1, 1),
                 titles: RefCell::new(Vec::new()),
@@ -645,15 +662,31 @@ unsafe fn begin_sampling(gl: &ffi::Gles2, user_data: &UserDataMap) -> Saved {
     }
 }
 
-/// The samples averaged into the one-texel target, and the frame's state put back.
-unsafe fn end_sampling(gl: &ffi::Gles2, user_data: &UserDataMap, saved: Saved) {
+/// The samples averaged into the one-texel target, and the frame's state put
+/// back. Whether they were averaged (no program, no average: S3).
+unsafe fn end_sampling(gl: &ffi::Gles2, user_data: &UserDataMap, saved: Saved) -> bool {
     unsafe {
         let progs = glass_gl::programs(gl, user_data);
         let tb = gl_objects(gl, user_data);
         gl.BindFramebuffer(ffi::FRAMEBUFFER, tb.avg.1);
         gl.Viewport(0, 0, 1, 1);
         gl.Disable(ffi::BLEND);
-        let p = &tb.average;
+        let Some(p) = &tb.average else {
+            // No average: the bar takes its fallback colour, state restored.
+            gl.BindFramebuffer(ffi::FRAMEBUFFER, saved.fbo as u32);
+            let v = saved.viewport;
+            gl.Viewport(v[0], v[1], v[2], v[3]);
+            if saved.scissor {
+                gl.Enable(ffi::SCISSOR_TEST);
+            }
+            if saved.blend {
+                gl.Enable(ffi::BLEND);
+            } else {
+                gl.Disable(ffi::BLEND);
+            }
+            return false;
+        };
+        let p = p.clone();
         gl.UseProgram(p.id);
         gl.BindBuffer(ffi::ARRAY_BUFFER, progs.vbo);
         gl.EnableVertexAttribArray(p.pos);
@@ -679,5 +712,6 @@ unsafe fn end_sampling(gl: &ffi::Gles2, user_data: &UserDataMap, saved: Saved) {
         } else {
             gl.Disable(ffi::BLEND);
         }
+        true
     }
 }

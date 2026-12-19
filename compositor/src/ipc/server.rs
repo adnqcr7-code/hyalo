@@ -1,15 +1,23 @@
 //! The IPC socket's server side, on the compositor's event loop.
+//!
+//! Bounds (#4): a request line, a connection's reply backlog, the connection and
+//! subscriber counts and the work done per dispatch are all capped, and replies are
+//! written non-blocking from a queue — a client that floods, pipelines or stops
+//! reading is dropped, never allowed to freeze or OOM the compositor. Every request,
+//! reads and the event stream included, is authorized against the peer's credentials
+//! (#13): any live same-uid process may read, nobody else gets anything.
 
 use std::{
     io::{Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
+    sync::{Arc, atomic::{AtomicUsize, Ordering}},
 };
 
 use smithay::reexports::calloop::{Interest, Mode, PostAction, generic::Generic};
 
 use super::{Event, Reply, Request, Response};
-use veltrix_access::{Consent, ConsentWatch, Operation, Peer};
+use veltrix_access::{Consent, Operation, Peer};
 use crate::{config, outputs, state::Hyalo};
 
 #[derive(Default)]
@@ -18,17 +26,26 @@ pub struct IpcState {
     subscribers: Vec<Subscriber>,
     /// Retries the subscribers with a backlog while any has one (`flush_subscribers`).
     flush_timer: Option<smithay::reexports::calloop::RegistrationToken>,
-    consent: ConsentWatch,
+    /// Live request connections, for the cap in `accept`.
+    connections: Arc<AtomicUsize>,
     /// Epoch, serial, session boundaries and watched launches (observe.rs).
     pub observe: super::observe::Observation,
 }
 
 /// What a subscriber still has to read, and since when it has been behind. Never written to
 /// blocking: a subscriber is either drained a little at a time from the event loop or dropped.
+/// `sent` is how much of `out` already went: draining from the front per write is quadratic.
 struct Subscriber {
     stream: UnixStream,
     out: Vec<u8>,
+    sent: usize,
     behind_since: Option<std::time::Instant>,
+}
+
+impl Subscriber {
+    fn backlog(&self) -> usize {
+        self.out.len() - self.sent
+    }
 }
 
 /// A subscriber more than this behind, in bytes or in time, is closed — never thinned: what it
@@ -37,27 +54,48 @@ const MAX_BACKLOG: usize = 1 << 20;
 const MAX_LAG: std::time::Duration = std::time::Duration::from_secs(2);
 const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// The bounds on a request connection (#4). A settings patch or a minimize-target map
+/// is kilobytes; 256 KiB a line is generous. Replies (windows, config) are far under
+/// 4 MiB. The shell, sessiond and a handful of scripts are the real clients.
+const MAX_LINE: usize = 256 * 1024;
+const MAX_OUT: usize = 4 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 128;
+const MAX_SUBSCRIBERS: usize = 32;
+/// Work per dispatch, so one flooding client cannot monopolise the event loop: the
+/// sources are level-triggered and fire again while data remains.
+const MAX_READ_PER_DISPATCH: usize = 256 * 1024;
+const MAX_ACCEPT_PER_DISPATCH: usize = 32;
+/// Requests handled per dispatch: byte caps alone let 256 KiB of tiny requests
+/// (~10k, each with full identity revalidation) monopolise the loop. The rest
+/// stay buffered and the source re-registers; the writable edge (or the next
+/// readable one) runs the next batch.
+const MAX_REQUESTS_PER_DISPATCH: usize = 64;
+
 impl Subscriber {
     /// Writes what it can without blocking. False: close it.
     fn flush(&mut self, now: std::time::Instant) -> bool {
         let _ = self.stream.set_nonblocking(true);
-        while !self.out.is_empty() {
-            match self.stream.write(&self.out) {
+        while self.backlog() > 0 {
+            match self.stream.write(&self.out[self.sent..]) {
                 Ok(0) => return false,
-                Ok(n) => {
-                    self.out.drain(..n);
-                }
+                Ok(n) => self.sent += n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => return false,
             }
         }
-        if self.out.is_empty() {
+        if self.backlog() == 0 {
+            self.out.clear();
+            self.sent = 0;
             self.behind_since = None;
             return true;
         }
+        if self.sent > MAX_BACKLOG {
+            self.out.drain(..self.sent);
+            self.sent = 0;
+        }
         let since = *self.behind_since.get_or_insert(now);
-        self.out.len() <= MAX_BACKLOG && now.duration_since(since) < MAX_LAG
+        self.backlog() <= MAX_BACKLOG && now.duration_since(since) < MAX_LAG
     }
 }
 
@@ -70,9 +108,33 @@ impl Drop for IpcState {
 }
 
 pub fn start(state: &mut Hyalo) {
-    state.ipc.consent = ConsentWatch::start();
     let path = super::socket_path(&state.socket_name.to_string_lossy());
-    let _ = std::fs::remove_file(&path);
+    // The /tmp fallback lives in a private per-uid directory (ipc/mod.rs); without a
+    // runtime dir, make sure of it before binding. A directory that is not ours is
+    // never removed or used: IPC does not start (#13).
+    let fallback = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .is_none_or(|p| !p.is_absolute());
+    if fallback
+        && let Some(dir) = path.parent()
+        && let Err(err) = super::private_socket_dir(dir)
+    {
+        tracing::error!(?path, ?err, "IPC socket not available");
+        return;
+    }
+    // A stale socket of ours from a crashed session may be removed; anything else at
+    // the path (another user's socket, a planted file or symlink) is left alone and
+    // IPC does not start — blindly removing it let another user squat the path (#13).
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        // Safety: geteuid cannot fail.
+        if meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() } {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            tracing::error!(?path, "IPC socket path is occupied by something that is not our socket");
+            return;
+        }
+    }
     let listener = match UnixListener::bind(&path) {
         Ok(l) => l,
         Err(err) => {
@@ -80,14 +142,22 @@ pub fn start(state: &mut Hyalo) {
             return;
         }
     };
+    // Owner-only, whatever the umask: the socket discloses the desktop (#13).
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     let _ = listener.set_nonblocking(true);
-    // Safety: still single-threaded at startup.
-    unsafe { std::env::set_var("HYALO_SOCKET", &path) };
+    // HYALO_SOCKET was published in Hyalo::new, before threads spawn (S11); the path
+    // there and here are the same `socket_path` of the same display name.
     state.ipc.path = Some(path);
     let source = Generic::new(listener, Interest::READ, Mode::Level);
     let inserted = state.loop_handle.insert_source(source, |_, listener, state| {
-        while let Ok((stream, _)) = listener.accept() {
-            accept(state, stream);
+        for _ in 0..MAX_ACCEPT_PER_DISPATCH {
+            match listener.accept() {
+                Ok((stream, _)) => accept(state, stream),
+                Err(_) => break,
+            }
         }
         Ok(PostAction::Continue)
     });
@@ -96,89 +166,207 @@ pub fn start(state: &mut Hyalo) {
     }
 }
 
+/// One connection's slot in the cap, freed when its source is dropped.
+struct ConnectionSlot(Arc<AtomicUsize>);
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Where the next complete line in `buffer` ends (exclusive of the newline), or why
+/// there is none yet: `None` = wait for more, `Err` = over the cap, drop the client.
+fn line_end(buffer: &[u8]) -> Option<Result<usize, ()>> {
+    match buffer.iter().take(MAX_LINE + 1).position(|b| *b == b'\n') {
+        Some(end) => Some(Ok(end)),
+        None if buffer.len() > MAX_LINE => Some(Err(())),
+        None => None,
+    }
+}
+
+/// Queues a reply line; false when the backlog is over the cap (drop the client).
+fn queue_reply(out: &mut Vec<u8>, sent: usize, reply: &Reply) -> bool {
+    match serde_json::to_vec(reply) {
+        Ok(mut text) => {
+            text.push(b'\n');
+            out.extend_from_slice(&text);
+            out.len() - sent <= MAX_OUT
+        }
+        Err(_) => true,
+    }
+}
+
+/// Writes what the socket takes without blocking. False: close the connection.
+fn flush_out(s: &mut UnixStream, out: &mut Vec<u8>, sent: &mut usize) -> bool {
+    while *sent < out.len() {
+        match s.write(&out[*sent..]) {
+            Ok(0) => return false,
+            Ok(n) => *sent += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    if *sent == out.len() {
+        out.clear();
+        *sent = 0;
+    } else if *sent > MAX_BACKLOG {
+        out.drain(..*sent);
+        *sent = 0;
+    }
+    true
+}
+
 fn accept(state: &mut Hyalo, stream: UnixStream) {
+    if state.ipc.connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+        return; // Dropped: the cap is the answer to a connection flood (#4).
+    }
+    state.ipc.connections.fetch_add(1, Ordering::Relaxed);
+    let slot = ConnectionSlot(state.ipc.connections.clone());
     let peer = Peer::from_socket(&stream).map_err(|e| format!("AccessDenied: {e}"));
     let _ = stream.set_nonblocking(true);
-    let mut buffer = Vec::new();
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::new();
+    let mut sent = 0usize;
     let mut warned = false;
-    let source = Generic::new(stream, Interest::READ, Mode::Level);
-    let _ = state.loop_handle.insert_source(source, move |_, stream, state| {
-        let mut chunk = [0u8; 4096];
+    let mut eof = false;
+    // Edge-triggered read+write: replies flush from the queue when the socket takes
+    // them, without a writable level-trigger spinning the loop while it is idle, and
+    // without ever flipping the socket blocking (#4).
+    let source = Generic::new(stream, Interest { readable: true, writable: true }, Mode::Edge);
+    let _ = state.loop_handle.insert_source(source, move |readiness, stream, state| {
+        let _slot = &slot;
         // Safety: the stream is only ever read and written here, never closed under us.
         let s = unsafe { stream.get_mut() };
-        loop {
-            match s.read(&mut chunk) {
-                Ok(0) => return Ok(PostAction::Remove),
-                Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => return Ok(PostAction::Remove),
+        if readiness.writable && !flush_out(s, &mut out, &mut sent) {
+            return Ok(PostAction::Remove);
+        }
+        let mut read_capped = false;
+        if readiness.readable && !eof {
+            let mut chunk = [0u8; 4096];
+            let mut read = 0;
+            loop {
+                match s.read(&mut chunk) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        buffer.extend_from_slice(&chunk[..n]);
+                        read += n;
+                        if read >= MAX_READ_PER_DISPATCH {
+                            read_capped = true;
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return Ok(PostAction::Remove),
+                }
             }
         }
-        while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=end).collect();
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim();
-            if line.is_empty() {
+        // Complete lines, in order, from a cursor: one drain at the end, not one per
+        // line (the old per-line drain was quadratic on a pipelined burst, #4).
+        let mut offset = 0;
+        let mut handled = 0usize;
+        let mut capped = false;
+        while let Some(line) = line_end(&buffer[offset..]) {
+            if handled >= MAX_REQUESTS_PER_DISPATCH {
+                capped = true;
+                break;
+            }
+            let Ok(end) = line else { return Ok(PostAction::Remove) }; // Over MAX_LINE.
+            let text = String::from_utf8_lossy(&buffer[offset..offset + end]);
+            let text = text.trim().to_owned();
+            offset += end + 1;
+            if text.is_empty() {
                 continue;
             }
-            let reply = match serde_json::from_str::<Request>(line) {
+            handled += 1;
+            match serde_json::from_str::<Request>(&text) {
                 Ok(Request::EventStream { snapshot }) => {
-                    match s.try_clone() {
-                        Ok(clone) => {
-                            let _ = write_line(s, &Reply::Ok(Response::Handled));
-                            // Queued before it joins the subscribers, in this same dispatch:
-                            // nothing can be broadcast in between (observe.rs, the barrier),
-                            // and nothing is written to it blocking, however large.
-                            let mut out = Vec::new();
-                            if snapshot {
-                                let event = state.snapshot_event();
-                                let serial = state.ipc.observe.serial();
-                                if let Ok(text) = serde_json::to_vec(&state.stamped(&event, serial)) {
-                                    out = text;
-                                    out.push(b'\n');
-                                }
-                            }
-                            let mut sub = Subscriber { stream: clone, out, behind_since: None };
-                            if sub.flush(std::time::Instant::now()) {
-                                let behind = !sub.out.is_empty();
-                                state.ipc.subscribers.push(sub);
-                                if behind {
-                                    arm_flush(state);
-                                }
-                            }
+                    // The stream discloses the desktop live: authorized like a read,
+                    // which is to say peer-checked (#13) — it used to skip checks.
+                    let denied = authorize(&Request::EventStream { snapshot }, peer.as_ref().map_err(String::as_str), state.consent.get());
+                    if let Err(message) = denied {
+                        if !queue_reply(&mut out, sent, &Reply::AccessDenied { error: message, code: "AccessDenied" }) {
+                            return Ok(PostAction::Remove);
                         }
-                        Err(_) => return Ok(PostAction::Remove),
+                        continue;
+                    }
+                    if state.ipc.subscribers.len() >= MAX_SUBSCRIBERS {
+                        if !queue_reply(&mut out, sent, &Reply::Error("too many event subscribers".into())) {
+                            return Ok(PostAction::Remove);
+                        }
+                        continue;
+                    }
+                    let Ok(clone) = s.try_clone() else { return Ok(PostAction::Remove) };
+                    // Whatever replies are still queued go first, then Handled, then the
+                    // snapshot — all in the subscriber's backlog, in this same dispatch:
+                    // nothing can be broadcast in between (observe.rs, the barrier), and
+                    // nothing is written blocking, however large.
+                    let mut sub_out = std::mem::take(&mut out);
+                    let sub_sent = sent;
+                    sent = 0;
+                    if !queue_reply(&mut sub_out, sub_sent, &Reply::Ok(Response::Handled)) {
+                        return Ok(PostAction::Remove);
+                    }
+                    if snapshot {
+                        let event = state.snapshot_event();
+                        let serial = state.ipc.observe.serial();
+                        if let Ok(mut text) = serde_json::to_vec(&state.stamped(&event, serial)) {
+                            text.push(b'\n');
+                            sub_out.extend_from_slice(&text);
+                        }
+                    }
+                    let mut sub = Subscriber { stream: clone, out: sub_out, sent: sub_sent, behind_since: None };
+                    if sub.flush(std::time::Instant::now()) {
+                        let behind = sub.backlog() > 0;
+                        state.ipc.subscribers.push(sub);
+                        if behind {
+                            arm_flush(state);
+                        }
                     }
                     // The connection is a stream from now on; nothing more is read from it.
                     return Ok(PostAction::Remove);
                 }
-                Ok(req) => match authorize_request(state, &req, peer.as_ref().map_err(String::as_str), state.ipc.consent.get()) {
-                    Ok(()) => handle(state, req),
-                    Err(message) => {
-                        if !warned {
-                            tracing::warn!(%message, "IPC denied: development clients need an exact root-owned grant in /etc/veltrix/access.d; register this checkout with install.sh --dev");
-                            warned = true;
+                Ok(req) => {
+                    let reply = match authorize_request(state, &req, peer.as_ref().map_err(String::as_str), state.consent.get()) {
+                        Ok(()) => handle(state, req, peer.as_ref().ok()),
+                        Err(message) => {
+                            if !warned {
+                                tracing::warn!(%message, "IPC denied: development clients need an exact root-owned grant in /etc/veltrix/access.d; register this checkout with install.sh --dev");
+                                warned = true;
+                            }
+                            Reply::AccessDenied { error: message, code: "AccessDenied" }
                         }
-                        Reply::AccessDenied { error: message, code: "AccessDenied" }
-                    },
-                },
-                Err(err) => Reply::Error(format!("cannot read the request: {err}")),
-            };
-            if write_line(s, &reply).is_err() {
-                return Ok(PostAction::Remove);
+                    };
+                    if !queue_reply(&mut out, sent, &reply) {
+                        return Ok(PostAction::Remove);
+                    }
+                }
+                Err(err) => {
+                    if !queue_reply(&mut out, sent, &Reply::Error(format!("cannot read the request: {err}"))) {
+                        return Ok(PostAction::Remove);
+                    }
+                }
             }
+        }
+        buffer.drain(..offset);
+        if !flush_out(s, &mut out, &mut sent) {
+            return Ok(PostAction::Remove);
+        }
+        if eof && out.is_empty() {
+            return Ok(PostAction::Remove);
+        }
+        // Edge-triggered: hitting the read cap may leave data unread with no new
+        // edge coming, so re-register to be told again. A reply backlog needs no
+        // such help: the writable edge fires when the socket drains.
+        if read_capped || capped {
+            return Ok(PostAction::Reregister);
         }
         Ok(PostAction::Continue)
     });
-}
-
-fn write_line<T: serde::Serialize>(s: &mut UnixStream, value: &T) -> std::io::Result<()> {
-    let mut text = serde_json::to_string(value).map_err(std::io::Error::other)?;
-    text.push('\n');
-    let _ = s.set_nonblocking(false);
-    let r = s.write_all(text.as_bytes());
-    let _ = s.set_nonblocking(true);
-    r
 }
 
 /// Exhaustive classification: adding a Request requires an explicit policy decision.
@@ -230,11 +418,11 @@ fn operation(req: &Request) -> Operation {
     }
 }
 fn authorize(req: &Request, peer: Result<&Peer, &str>, consent: Consent) -> Result<(), String> {
-    let op = operation(req);
-    if matches!(op, Operation::Read | Operation::OpenSurface | Operation::Reload) {
-        return Ok(());
-    }
-    peer.map_err(str::to_owned)?.authorize(op, consent)
+    // No free reads (#13): Read/OpenSurface/Reload disclose window titles, pids and
+    // the merged config, so the peer's credentials are checked like any other op.
+    // Any live same-uid role, External included, may still read (veltrix-access
+    // `permitted`), so the shell and `msg` are unaffected.
+    peer.map_err(str::to_owned)?.authorize(operation(req), consent)
 }
 
 /// Legacy Settings' existing focus-window call is limited to a window whose
@@ -252,13 +440,36 @@ fn authorize_request(state: &Hyalo, req: &Request, peer: Result<&Peer, &str>, co
     Err(denied)
 }
 
-fn handle(state: &mut Hyalo, req: Request) -> Reply {
+fn handle(state: &mut Hyalo, req: Request, peer: Option<&Peer>) -> Reply {
     match req {
         Request::Version => Reply::Ok(Response::Version { version: env!("CARGO_PKG_VERSION").into() }),
         Request::Outputs => Reply::Ok(Response::Outputs { outputs: outputs::info(state) }),
         Request::SetOutput { ref name, .. } => {
             let name = name.clone();
-            let base = state.config.outputs.get(&name).cloned().unwrap_or_default();
+            // Merge onto what is actually in force (auto included), never
+            // onto config defaults: setting only the mode must not reset
+            // an auto scale to 1.0.
+            let base = state
+                .resolved_outputs
+                .get(&name)
+                .cloned()
+                .or_else(|| {
+                    outputs::info(state)
+                        .into_iter()
+                        .find(|o| o.name == name)
+                        .map(|o| config::OutputConfig {
+                            enabled: o.enabled,
+                            mode: o
+                                .current_mode
+                                .map(|m| format!("{}x{}@{:.3}", m.width, m.height, m.refresh as f64 / 1000.0))
+                                .unwrap_or_default(),
+                            scale: o.scale,
+                            position: o.position,
+                            transform: o.transform,
+                            vrr: o.vrr,
+                        })
+                })
+                .unwrap_or_default();
             let cfg = super::merged_output_config(&base, &req);
             // Runtime only: the shell persists what the user chose in its own settings.
             match crate::display::legacy_apply(state, &name, &cfg) {
@@ -274,7 +485,16 @@ fn handle(state: &mut Hyalo, req: Request) -> Reply {
             Err(e) => Reply::Error(e),
         },
         Request::Screenshot { path, output } => {
-            match crate::backend::screenshot(state, output.as_deref(), std::path::Path::new(&path)) {
+            // A shell-role caller writes where it likes; an external caller granted
+            // only allow-screenshot may not truncate arbitrary files with PNG bytes
+            // (#16): its path is validated (screenshot.rs).
+            let trusted = peer.is_some_and(|p| p.authorize(Operation::Capture, Consent::default()).is_ok());
+            let checked = if trusted {
+                Ok(std::path::PathBuf::from(&path))
+            } else {
+                crate::screenshot::validate_external_path(std::path::Path::new(&path))
+            };
+            match checked.and_then(|p| crate::backend::screenshot(state, output.as_deref(), &p)) {
                 Ok(()) => Reply::Ok(Response::Handled),
                 Err(e) => Reply::Error(e),
             }
@@ -298,7 +518,7 @@ fn handle(state: &mut Hyalo, req: Request) -> Reply {
         },
         Request::Xwayland => Reply::Ok(Response::Xwayland {
             display: state.x11.display.map(|d| format!(":{d}")),
-            ready: state.x11.wm.is_some(),
+            ready: state.x11.ready_at.is_some(),
             scale: state.x11.scale,
             overrides: state.wm.x11_overrides.len(),
         }),
@@ -378,10 +598,13 @@ pub fn broadcast(state: &mut Hyalo, event: &Event) {
     text.push(b'\n');
     let now = std::time::Instant::now();
     state.ipc.subscribers.retain_mut(|s| {
+        if s.backlog() > MAX_BACKLOG {
+            return false;
+        }
         s.out.extend_from_slice(&text);
         s.flush(now)
     });
-    if state.ipc.subscribers.iter().any(|s| !s.out.is_empty()) {
+    if state.ipc.subscribers.iter().any(|s| s.backlog() > 0) {
         arm_flush(state);
     }
 }
@@ -395,7 +618,7 @@ fn arm_flush(state: &mut Hyalo) {
     let token = state.loop_handle.insert_source(Timer::from_duration(FLUSH_EVERY), |_, _, state| {
         let now = std::time::Instant::now();
         state.ipc.subscribers.retain_mut(|s| s.flush(now));
-        if state.ipc.subscribers.iter().any(|s| !s.out.is_empty()) {
+        if state.ipc.subscribers.iter().any(|s| s.backlog() > 0) {
             TimeoutAction::ToDuration(FLUSH_EVERY)
         } else {
             state.ipc.flush_timer = None;
@@ -632,17 +855,37 @@ mod policy_tests {
         let req = Request::Do { command: "spawn touch /should-never-exist".into() };
         assert_eq!(operation(&req), Operation::Spawn);
         assert!(authorize(&req, Err("identity unavailable"), Consent::default()).is_err());
-        assert!(authorize(&Request::Windows, Err("identity unavailable"), Consent::default()).is_ok());
+        assert!(authorize(&Request::Windows, Err("identity unavailable"), Consent::default()).is_err(),
+            "reads disclose titles/pids/config: peer-checked like everything else");
+        assert!(authorize(&Request::EventStream { snapshot: false }, Err("identity unavailable"), Consent::default()).is_err());
         assert_eq!(operation(&Request::Do { command: "close-window".into() }), Operation::CloseWindow);
         assert_eq!(operation(&Request::Do { command: "kill-window".into() }), Operation::CloseWindow);
         assert_eq!(operation(&Request::Do { command: "reload-config".into() }), Operation::Reload);
         assert_eq!(operation(&Request::Do { command: "display-selector".into() }), Operation::OpenSurface);
         let (socket, _other) = UnixStream::pair().unwrap();
         let peer = Peer::from_socket(&socket).unwrap();
+        assert!(authorize(&Request::Windows, Ok(&peer), Consent::default()).is_ok(),
+            "a live same-uid external peer still reads: shell and msg unaffected");
+        assert!(authorize(&Request::ReloadConfig, Ok(&peer), Consent::default()).is_ok());
         let req = Request::Do { command: "pseudo".into() };
         assert!(authorize(&req, Ok(&peer), Consent::default()).is_err());
         assert!(authorize(&req, Ok(&peer), Consent { control: true, ..Consent::default() }).is_ok());
         assert!(authorize(&req, Ok(&peer), Consent::default()).is_err(), "revocation is read per request");
+        // The line cap: a complete line at the cap passes, one byte more with no
+        // newline drops the client instead of buffering without limit.
+        assert_eq!(line_end(b"{}"), None);
+        assert_eq!(line_end(b"{}\n{}"), Some(Ok(2)));
+        assert_eq!(line_end(&vec![b'x'; MAX_LINE]), None, "at the cap, still waiting");
+        assert_eq!(line_end(&vec![b'x'; MAX_LINE + 1]), Some(Err(())));
+        let mut capped = vec![b'x'; MAX_LINE];
+        capped.push(b'\n');
+        assert_eq!(line_end(&capped), Some(Ok(MAX_LINE)));
+        // The reply backlog cap.
+        let mut out = vec![0u8; MAX_OUT];
+        assert!(!queue_reply(&mut out, 0, &Reply::Ok(Response::Handled)));
+        let mut out = Vec::new();
+        assert!(queue_reply(&mut out, 0, &Reply::Ok(Response::Handled)));
+        assert!(out.ends_with(b"\n"));
         let json = serde_json::to_value(Reply::AccessDenied { error: "enable computer control".into(), code: "AccessDenied" }).unwrap();
         assert_eq!(json["code"], "AccessDenied");
         assert_eq!(json["error"], "enable computer control");

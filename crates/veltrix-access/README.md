@@ -6,7 +6,8 @@ GLib store thread immediately before Set/Apply. It does not change the TS
 Shell.Request interface or forward anything to TS.
 
 Read state, open a shell surface, revoke control and reload the existing
-configuration are public operations. Hyalo already watches those configuration
+configuration are public to any live same-uid peer (identity is still
+revalidated per operation; a dead or exec'd peer loses them). Hyalo already watches those configuration
 files, so public reload preserves veltrix-wm/veltrix-update without granting a new
 configuration-write capability.
 Other operations require `org.veltrix.ai/allow-computer-control` or an installed
@@ -22,7 +23,7 @@ The explicit native executable roles are:
 | `/usr/lib/veltrix/veltrix-settings-native` | configuration, native pin layout, app icons, app autostart and new-marker acknowledgement |
 | `/usr/lib/veltrix/veltrix-settings` (dedicated TS host) | activate only a mapped native Wayland window belonging to its authenticated PID |
 | `/usr/bin/veltrix-sessiond` | configuration, power, night light |
-| `/usr/bin/veltrix-shell` (future Rust) | windows, close requests, minimize target rectangles, native pin layout, app icons, app launch, autostart and new-marker acknowledgement |
+| `/usr/bin/veltrix-shell` (future Rust) | windows, close requests, minimize target rectangles, capture (overview thumbnails), native pin layout, app icons, app launch, autostart and new-marker acknowledgement |
 | `/usr/bin/veltrix-apps` (future native launcher) | native pin layout, app launch and new-marker acknowledgement (A3); no autostart/capture/windows/general config/spawn |
 | `/usr/lib/veltrix/veltrix-shell` (existing dedicated TS host) | windows, close, minimize targets, configuration, capture, output layout, night light |
 
@@ -66,9 +67,14 @@ Config1 returns `org.veltrix.Config1.Error.AccessDenied`; reads stay public.
 This is cooperative consent within one Unix user, not a sandbox against hostile
 same-UID programs (which can launch/inject into another program, edit their own
 settings or exercise other desktop protocols). This block protects the Hyalo
-JSON socket and Rust Config1 writes. **Wayland screencopy/image-copy-capture
-remains outside this ACL by the owner's decision**; tools such as grim can still
-capture through those protocols. Existing Display1 D-Bus transaction/lease
+JSON socket and Rust Config1 writes. Hyalo also gates the privileged Wayland
+globals on it: screencopy, image-copy-capture, the capture sources and
+foreign-toplevel-list need `allow-screenshot` (or a Capture role: the shells);
+the virtual keyboard and data-control need `allow-computer-control`. External
+tools (grim, wf-recorder, wl-paste/cliphist, wtype) therefore need the matching
+toggle on. Layer-shell, material, layers, window-controls, drag-feedback and
+focus-grab stay unrestricted-only: they are how the shell and apps draw, and
+gating them on AI consent would break the desktop itself. Existing Display1 D-Bus transaction/lease
 rules and other service interfaces are not replaced by this socket policy.
 Do not claim screen capture is generally protected or that the installed TS
 session has been migrated. Trusted installed executable acceptance requires an

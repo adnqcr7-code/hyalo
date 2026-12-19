@@ -286,26 +286,38 @@ pub fn arrange_output(output: &Output) {
         };
         let (location, size) = place(&data, source);
         if let (Some(edge), ExclusiveZone::Exclusive(amount)) = (reserved_edge(&data), data.exclusive_zone) {
+            // Client-declared i32 margins and a u32 zone cast to i32: clamp both to
+            // the output and saturate, or i32::MAX margins overflow (debug panic,
+            // release wrap-to-garbage) in the cuts below (S4).
             let m = &data.margin;
-            let amount = amount as i32;
+            let clamp_margin = |v: i32, limit: i32| v.clamp(-limit, limit);
+            let amount = i32::try_from(amount).unwrap_or(i32::MAX).clamp(0, whole.size.w.max(whole.size.h));
             match edge {
                 Anchor::TOP => {
-                    let cut = (whole.loc.y + amount + m.top - zone.loc.y).max(0);
-                    zone.loc.y += cut;
-                    zone.size.h -= cut;
+                    let cut = whole.loc.y.saturating_add(amount)
+                        .saturating_add(clamp_margin(m.top, whole.size.h))
+                        .saturating_sub(zone.loc.y).max(0);
+                    zone.loc.y = zone.loc.y.saturating_add(cut);
+                    zone.size.h = zone.size.h.saturating_sub(cut);
                 }
                 Anchor::BOTTOM => {
-                    let edge_y = whole.loc.y + whole.size.h - amount - m.bottom;
-                    zone.size.h = zone.size.h.min(edge_y - zone.loc.y);
+                    let edge_y = whole.loc.y.saturating_add(whole.size.h)
+                        .saturating_sub(amount)
+                        .saturating_sub(clamp_margin(m.bottom, whole.size.h));
+                    zone.size.h = zone.size.h.min(edge_y.saturating_sub(zone.loc.y));
                 }
                 Anchor::LEFT => {
-                    let cut = (whole.loc.x + amount + m.left - zone.loc.x).max(0);
-                    zone.loc.x += cut;
-                    zone.size.w -= cut;
+                    let cut = whole.loc.x.saturating_add(amount)
+                        .saturating_add(clamp_margin(m.left, whole.size.w))
+                        .saturating_sub(zone.loc.x).max(0);
+                    zone.loc.x = zone.loc.x.saturating_add(cut);
+                    zone.size.w = zone.size.w.saturating_sub(cut);
                 }
                 _ => {
-                    let edge_x = whole.loc.x + whole.size.w - amount - m.right;
-                    zone.size.w = zone.size.w.min(edge_x - zone.loc.x);
+                    let edge_x = whole.loc.x.saturating_add(whole.size.w)
+                        .saturating_sub(amount)
+                        .saturating_sub(clamp_margin(m.right, whole.size.w));
+                    zone.size.w = zone.size.w.min(edge_x.saturating_sub(zone.loc.x));
                 }
             }
         }
@@ -349,21 +361,29 @@ fn reserved_edge(data: &LayerSurfaceCachedState) -> Option<Anchor> {
 /// = as large as it is anchored to, or half).
 fn place(data: &LayerSurfaceCachedState, source: Rectangle<i32, Logical>) -> (Point<i32, Logical>, Size<i32, Logical>) {
     let (a, m) = (data.anchor, &data.margin);
+    // Margins are client-declared i32s: clamp each to the source's extent and
+    // saturate throughout, so i32::MAX cannot overflow or wrap the place (S4).
+    let left = m.left.clamp(-source.size.w, source.size.w);
+    let right = m.right.clamp(-source.size.w, source.size.w);
+    let top = m.top.clamp(-source.size.h, source.size.h);
+    let bottom = m.bottom.clamp(-source.size.h, source.size.h);
     let mut avail = source.size;
     if a.contains(Anchor::LEFT) {
-        avail.w -= m.left;
+        avail.w = avail.w.saturating_sub(left);
     }
     if a.contains(Anchor::RIGHT) {
-        avail.w -= m.right;
+        avail.w = avail.w.saturating_sub(right);
     }
     if a.contains(Anchor::TOP) {
-        avail.h -= m.top;
+        avail.h = avail.h.saturating_sub(top);
     }
     if a.contains(Anchor::BOTTOM) {
-        avail.h -= m.bottom;
+        avail.h = avail.h.saturating_sub(bottom);
     }
-    let mut w = data.size.w.min(avail.w);
-    let mut h = data.size.h.min(avail.h);
+    avail.w = avail.w.max(0);
+    avail.h = avail.h.max(0);
+    let mut w = data.size.w.clamp(0, avail.w);
+    let mut h = data.size.h.clamp(0, avail.h);
     if w == 0 {
         w = avail.w / 2;
     }
@@ -377,18 +397,18 @@ fn place(data: &LayerSurfaceCachedState, source: Rectangle<i32, Logical>) -> (Po
         h = avail.h;
     }
     let x = if a.contains(Anchor::LEFT) {
-        source.loc.x + m.left
+        source.loc.x.saturating_add(left)
     } else if a.contains(Anchor::RIGHT) {
-        source.loc.x + (avail.w - w)
+        source.loc.x.saturating_add(avail.w - w)
     } else {
-        source.loc.x + avail.w / 2 - w / 2
+        source.loc.x.saturating_add(avail.w / 2 - w / 2)
     };
     let y = if a.contains(Anchor::TOP) {
-        source.loc.y + m.top
+        source.loc.y.saturating_add(top)
     } else if a.contains(Anchor::BOTTOM) {
-        source.loc.y + (avail.h - h)
+        source.loc.y.saturating_add(avail.h - h)
     } else {
-        source.loc.y + avail.h / 2 - h / 2
+        source.loc.y.saturating_add(avail.h / 2 - h / 2)
     };
     ((x, y).into(), (w, h).into())
 }
@@ -401,5 +421,33 @@ fn enter_output(output: &Output, surface: &WlSurface) {
     enter(surface);
     for (popup, _) in PopupManager::popups_for_surface(surface) {
         enter(popup.wl_surface());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extreme_margins_and_sizes_place_without_overflow() {
+        let source = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let mut data = LayerSurfaceCachedState {
+            anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+            ..Default::default()
+        };
+        data.margin.top = i32::MAX;
+        data.margin.left = i32::MIN;
+        data.margin.right = i32::MAX;
+        data.size = (i32::MAX, i32::MAX).into();
+        let (loc, size) = place(&data, source);
+        assert!(size.w >= 0 && size.w <= 1920 && size.h >= 0 && size.h <= 1080, "{loc:?} {size:?}");
+        // A normal bar still places exactly as before.
+        let mut bar = LayerSurfaceCachedState {
+            anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+            ..Default::default()
+        };
+        bar.margin.top = 4;
+        bar.size = (0, 36).into();
+        assert_eq!(place(&bar, source), ((0, 4).into(), (1920, 36).into()));
     }
 }

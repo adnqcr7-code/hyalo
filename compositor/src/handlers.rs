@@ -21,7 +21,7 @@ use smithay::{
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         fractional_scale::FractionalScaleHandler,
         output::OutputHandler,
-        pointer_constraints::{PointerConstraintsHandler, with_pointer_constraint},
+        pointer_constraints::PointerConstraintsHandler,
         selection::{
             SelectionHandler,
             data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus},
@@ -104,6 +104,8 @@ impl CompositorHandler for Hyalo {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         use smithay::reexports::wayland_server::Resource;
+        // A focus grab whose surface died gives the keyboard back (focus_grab.rs).
+        self.focus_grab_surface_destroyed(surface);
         if self.dnd_feedback.surface_destroyed(&surface.id()) {
             self.cursor_status = self.dnd_cursor();
             self.queue_redraw(None);
@@ -318,22 +320,43 @@ impl FractionalScaleHandler for Hyalo {}
 
 impl PointerConstraintsHandler for Hyalo {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
-        // Activate it at once when the surface already has the pointer.
+        // Activate it at once when the surface already has the pointer, inside the
+        // region it named (input.rs `activate_constraint_under_pointer`).
         if pointer.current_focus().as_ref() == Some(surface) {
-            with_pointer_constraint(surface, pointer, |constraint| {
-                if let Some(c) = constraint {
-                    c.activate();
-                }
-            });
+            self.activate_constraint_under_pointer();
         }
     }
 
+    /// Where the client draws its cursor while the pointer is locked: remembered, and
+    /// the pointer is warped there when the constraint is destroyed (`remove_constraint`
+    /// below), instead of reappearing wherever it was locked. Not applied while locked:
+    /// hit-testing and buttons keep using the place the pointer actually is.
     fn cursor_position_hint(
         &mut self,
-        _surface: &WlSurface,
+        surface: &WlSurface,
         _pointer: &PointerHandle<Self>,
-        _location: Point<f64, Logical>,
+        location: Point<f64, Logical>,
     ) {
+        self.keys.cursor_hint = Some((surface.clone(), location));
+    }
+
+    fn remove_constraint(
+        &mut self,
+        surface: &WlSurface,
+        _pointer: &PointerHandle<Self>,
+        _constraint_remove: smithay::wayland::pointer_constraints::ConstraintRemove,
+    ) {
+        let Some((hint_surface, hint)) = self.keys.cursor_hint.take() else { return };
+        if &hint_surface != surface || !surface.is_alive() || self.lock.is_locked() {
+            return;
+        }
+        // Only from the surface that held the pointer, and only to a place on it.
+        let pos = self.seat.get_pointer().unwrap().current_location();
+        if let Some((under, origin)) = self.surface_under(pos)
+            && &under == surface
+        {
+            self.pointer_moved_to(origin + hint, smithay::backend::input::InputTime::now());
+        }
     }
 }
 

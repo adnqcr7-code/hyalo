@@ -295,6 +295,10 @@ pub fn on_commit(state: &Hyalo, surface: &WlSurface) {
     }
 }
 
+/// Tracked controls objects, across every client: one per window, and no desktop
+/// has a thousand windows (#18).
+const MAX_TRACKED: usize = 1024;
+
 pub struct ControlsGlobal;
 pub struct ControlsData {
     surface: Weak<WlSurface>,
@@ -337,8 +341,18 @@ impl Dispatch2<VeltrixWindowControlsManagerV1, Hyalo> for ControlsGlobal {
         if let veltrix_window_controls_manager_v1::Request::GetWindowControls { id, surface } = request {
             let res = data_init.init(id, ControlsData { surface: surface.downgrade(), told: Default::default() });
             tell(state, &res);
-            state.window_controls.retain(|r| r.is_alive());
-            state.window_controls.push(res);
+            // Bounded (#18): one tracked object per surface (a second ask replaces
+            // the first), and a global cap — this list is scanned on every commit,
+            // and one client asking forever used to grow it without limit. Past the
+            // cap the object still works; it just stops getting layout updates.
+            state.window_controls.retain(|r| {
+                r.is_alive()
+                    && r.data::<ControlsData>()
+                        .is_some_and(|d| d.surface.upgrade().is_ok_and(|s| s != surface))
+            });
+            if state.window_controls.len() < MAX_TRACKED {
+                state.window_controls.push(res);
+            }
         }
     }
 }
@@ -363,7 +377,11 @@ impl Dispatch2<VeltrixWindowControlsV1, Hyalo> for ControlsData {
     ) {
         use veltrix_window_controls_v1::Request;
         match request {
-            Request::SetPosition { x, y } => self.pending(|c| c.position = Some(Point::from((x, y)))),
+            // A NaN/infinite position would poison every rect test downstream.
+            Request::SetPosition { x, y } if x.is_finite() && y.is_finite() => {
+                self.pending(|c| c.position = Some(Point::from((x, y))))
+            }
+            Request::SetPosition { .. } => {}
             Request::UnsetPosition | Request::Destroy => self.pending(|c| c.position = None),
             // Close is always kept; an unknown bit is ignored.
             Request::SetButtons { buttons } => {
@@ -389,7 +407,7 @@ mod tests {
     #[test]
     fn layout_mirror_matches_default_component_export() {
         let token: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../toolkit/tokens/capsule.json"
+            "../../../tokens/capsule.json"
         )).unwrap();
         for (key, value) in [("height", BUTTON_H), ("button", HOVER_D), ("edge", EDGE), ("gap", GAP)] {
             assert_eq!(token["default"][key].as_f64(), Some(value), "capsule {key} mirror drift");

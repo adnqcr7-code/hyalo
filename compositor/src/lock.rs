@@ -11,14 +11,14 @@
 //! refracting the real wallpaper. (On Hyprland the lock surface is drawn over an opaque
 //! sheet, so `veltrix-lock` painted its own copy of the wallpaper and imitated the glass on it.)
 //!
-//! **A new lock comes in over the desktop, not over the bare wallpaper.** From the request on,
-//! the keyboard and the pointer reach the lock surfaces only; but an output goes on showing the
-//! session until ITS lock surface has a buffer (at most HOLD_SESSION), and then cuts straight to
-//! it. Cutting at the request showed the wallpaper alone for the frames the lock client needed
-//! to draw its first one: a flash, lighter than the desktop and than the lock screen's own
-//! veil (owner, 2026-10-02: "kitty lights up for an instant, then the lock screen appears"). A
-//! RELOCK — a new client taking over the lock of one that died — holds nothing: the session
-//! was hidden already and stays so.
+//! **A new lock hides the session at once.** From the request on, every output draws its
+//! lock surface over the wallpaper — or the wallpaper alone until the surface has a buffer —
+//! and nothing of the session, on any output, however it arrived: plugged in during the
+//! lock, woken from sleep, or left behind by a lock client that crashed. There used to be
+//! a one-second hold that kept showing the session until each lock surface drew, to avoid a
+//! flash of bare wallpaper; it also showed the desktop after sleep was supposedly locked,
+//! on a monitor plugged in during that second, and again when the client crashed inside
+//! it. Locked means hidden, so the hold is gone and the flash is the price.
 //!
 //! **"Locked" is said only when it is true.** The client is told the session is locked once
 //! every output that shows frames has shown one of the locked ones — on the tty backend, at the
@@ -47,7 +47,6 @@ use std::{
 };
 
 use smithay::{
-    backend::renderer::utils::with_renderer_surface_state,
     desktop::{PopupManager, WindowSurfaceType, utils::under_from_surface_tree},
     output::Output,
     reexports::{
@@ -83,12 +82,9 @@ const RELAUNCH_LIMIT: usize = 3;
 const RELAUNCH_WINDOW: Duration = Duration::from_secs(30);
 /// How often a held lock checks that its client is still there.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
-/// The longest a new lock keeps showing the session while its client draws its first frame;
-/// past it, an output without a lock surface shows the wallpaper alone.
-const HOLD_SESSION: Duration = Duration::from_secs(1);
 /// How long a lock client Hyalo started has to ask for the lock before Hyalo locks the session
-/// itself (the guard). Generous: a client that asks after it is not refused, only drawn without
-/// the hold — so a slow start costs a frame of bare wallpaper, never an open session.
+/// itself (the guard). Generous: a client that asks after it is not refused, only treated
+/// as a relock — so a slow start costs a frame of bare wallpaper, never an open session.
 const GUARD_AFTER: Duration = Duration::from_secs(5);
 
 /// The role Smithay gives a lock surface (not exported by it).
@@ -98,17 +94,18 @@ const LOCK_SURFACE_ROLE: &str = "ext_session_lock_surface_v1";
 enum Mode {
     #[default]
     Unlocked,
-    /// A client asked: nothing of the session can be reached, and the client hears `locked`
-    /// once every output in `waiting` has shown a locked frame. Until `hold_until` (a new
-    /// lock; never a relock) an output whose lock surface has no buffer yet still shows the
-    /// session.
-    Pending { locker: SessionLocker, waiting: Vec<Output>, hold_until: Option<Instant> },
+    /// A client asked: nothing of the session can be reached or drawn, and the client hears
+    /// `locked` once every output in `waiting` has shown a locked frame. `waiting` is
+    /// reconciled with the outputs there are (`reconcile_lock_outputs`): an output unplugged
+    /// while pending stops being waited for, and one plugged in starts being waited for, so
+    /// confirmation neither wedges nor runs ahead of a new monitor's first locked frame.
+    Pending { locker: SessionLocker, waiting: Vec<Output> },
     /// Confirmed. `lock` is the client's object: when it is gone the client is gone.
     Locked { lock: ExtSessionLockV1 },
     /// Locked by Hyalo itself: no client asked in time (`guard_session`). Drawn and reached
     /// like a lock whose client died; `waiting` is what must show a locked frame before sleep
-    /// may go.
-    Guard { waiting: Vec<Output> },
+    /// may go, and `announced` is whether sleep has already been told.
+    Guard { waiting: Vec<Output>, announced: bool },
 }
 
 pub struct LockState {
@@ -130,8 +127,15 @@ pub struct LockState {
     awaiting: Option<u64>,
 }
 
-/// The generation of the last frame rendered on an output (in its user data).
-struct RenderedGeneration(std::sync::Mutex<u64>);
+/// The lock generation queued for an output and the one actually on screen
+/// there (in its user data). Two numbers, not one: a frame merely built (or
+/// built and failed to queue/present) is not the desktop hidden, and sleep
+/// and lock confirmation may only rely on `shown`.
+#[derive(Default)]
+struct RenderedGeneration {
+    queued: std::sync::Mutex<u64>,
+    shown: std::sync::Mutex<u64>,
+}
 
 impl LockState {
     pub fn new(dh: &smithay::reexports::wayland_server::DisplayHandle) -> Self {
@@ -167,21 +171,23 @@ impl LockState {
         matches!(self.mode, Mode::Guard { .. })
     }
 
-    /// Does `output` show a locked frame (the lock surface over the wallpaper) rather than the
-    /// session? Once locked, always; while a new lock waits for its client, once the lock
-    /// surface there has a buffer, or once the hold is over.
-    pub fn draws_locked(&self, output: &Output) -> bool {
-        match &self.mode {
-            Mode::Unlocked => false,
-            Mode::Locked { .. } | Mode::Guard { .. } => true,
-            Mode::Pending { hold_until: None, .. } => true,
-            Mode::Pending { hold_until: Some(until), .. } => {
-                Instant::now() >= *until
-                    || self.surface_for(output).is_some_and(|s| {
-                        with_renderer_surface_state(s, |state| state.buffer().is_some()).unwrap_or(false)
-                    })
-            }
-        }
+    /// Does `output` draw a locked frame (the lock surface over the wallpaper, or the
+    /// wallpaper alone) rather than the session? From the lock request on, always, on every
+    /// output — including one plugged in while the lock is pending, and after a wake or a
+    /// lock-client crash. This is what the next frame will show; `shown_locked` is what is
+    /// on screen already.
+    pub fn draws_locked(&self, _output: &Output) -> bool {
+        self.is_locked()
+    }
+
+    /// Is a locked frame of this lock on screen on `output` already (rendered, and by the
+    /// backend's account shown)? What sleep may rely on, as opposed to `draws_locked`.
+    pub fn shown_locked(&self, output: &Output) -> bool {
+        self.is_locked()
+            && output
+                .user_data()
+                .get::<RenderedGeneration>()
+                .is_some_and(|g| *g.shown.lock().unwrap() == self.generation)
     }
 
     /// The lock surface on `output`, if its client made one.
@@ -189,14 +195,16 @@ impl LockState {
         self.surfaces.iter().find(|(o, s)| o == output && s.alive()).map(|(_, s)| s.wl_surface())
     }
 
-    /// The frame being rendered on `output` is a locked one (render/mod.rs).
-    pub fn note_rendered(&self, output: &Output) {
+    /// A locked frame was queued for presentation on `output` (the backend's
+    /// queue/submit succeeded — not merely built). `lock_frame_shown` promotes
+    /// it to shown at the vblank that presents it.
+    pub fn note_queued(&self, output: &Output) {
         if !self.draws_locked(output) {
             return;
         }
         let data = output.user_data();
-        data.insert_if_missing_threadsafe(|| RenderedGeneration(std::sync::Mutex::new(0)));
-        *data.get::<RenderedGeneration>().unwrap().0.lock().unwrap() = self.generation;
+        data.insert_if_missing_threadsafe(RenderedGeneration::default);
+        *data.get::<RenderedGeneration>().unwrap().queued.lock().unwrap() = self.generation;
     }
 }
 
@@ -260,31 +268,105 @@ impl Hyalo {
     /// A locked frame of this lock is on screen on `output` (the tty backend's vblank, the
     /// winit backend's submit). Once every output it waits for has one, the client is told.
     pub fn lock_frame_shown(&mut self, output: &Output) {
+        // Promote the queued locked frame: the backend calls this only for a
+        // frame it presented (vblank after a successful queue, winit submit,
+        // or an empty render whose damage tracker says the screen already
+        // shows this scene).
+        if let Some(g) = output.user_data().get::<RenderedGeneration>()
+            && *g.queued.lock().unwrap() == self.lock.generation
+        {
+            *g.shown.lock().unwrap() = self.lock.generation;
+        }
+        if self.lock.shown_locked(output) {
+            match &mut self.lock.mode {
+                Mode::Pending { waiting, .. } | Mode::Guard { waiting, .. } => {
+                    waiting.retain(|o| o != output);
+                }
+                _ => {}
+            }
+        }
+        self.reconcile_lock_outputs();
+    }
+
+    /// Outputs came, went, woke or stopped showing frames while locked (also called by the
+    /// backend/window manager on hotplug and wake, and once a second by the watch): the
+    /// set of outputs confirmation waits for is the set there is. An output unplugged
+    /// during a pending lock no longer wedges confirmation; one plugged in during it is
+    /// waited for, and draws locked from its first frame (`draws_locked`), never the
+    /// session. Lock surfaces of outputs that are gone are forgotten.
+    pub(crate) fn lock_outputs_changed(&mut self) {
+        if !self.lock.is_locked() {
+            return;
+        }
+        // A mode change while locked left the lock surface at the old size (S13):
+        // tell every lock surface its output's size again. send_configure is a
+        // no-op when the pending state matches what the client already has.
+        for (output, surface) in &self.lock.surfaces {
+            if let Some(geo) = self.space.output_geometry(output) {
+                surface.with_pending_state(|st| st.size = Some((geo.size.w as u32, geo.size.h as u32).into()));
+                surface.send_configure();
+            }
+        }
+        self.reconcile_lock_outputs();
+        self.refresh_pointer_focus();
+        self.queue_redraw(None);
+    }
+
+    fn reconcile_lock_outputs(&mut self) {
+        if !self.lock.is_locked() {
+            return;
+        }
+        let present = crate::backend::physical_outputs(self);
+        let showing: Vec<Output> = present
+            .iter()
+            .filter(|o| self.backend.output_shows_frames(o))
+            .cloned()
+            .collect();
+        self.lock.surfaces.retain(|(o, s)| present.contains(o) && s.alive());
         let generation = self.lock.generation;
-        let shown = output
-            .user_data()
-            .get::<RenderedGeneration>()
-            .is_some_and(|g| *g.0.lock().unwrap() == generation);
-        match &mut self.lock.mode {
+        let shown = |o: &Output| {
+            o.user_data()
+                .get::<RenderedGeneration>()
+                .is_some_and(|g| *g.shown.lock().unwrap() == generation)
+        };
+        enum Done {
+            Nothing,
+            Confirm,
+            GuardOnScreen,
+        }
+        let done = match &mut self.lock.mode {
             Mode::Pending { waiting, .. } => {
-                if shown {
-                    waiting.retain(|o| o != output);
+                waiting.retain(|o| showing.contains(o));
+                for output in &showing {
+                    if !waiting.contains(output) && !shown(output) {
+                        waiting.push(output.clone());
+                    }
                 }
-                if waiting.is_empty() {
-                    self.confirm_lock();
+                if waiting.is_empty() { Done::Confirm } else { Done::Nothing }
+            }
+            Mode::Guard { waiting, announced } => {
+                waiting.retain(|o| showing.contains(o));
+                for output in &showing {
+                    if !waiting.contains(output) && !shown(output) {
+                        waiting.push(output.clone());
+                    }
+                }
+                if waiting.is_empty() && !*announced {
+                    *announced = true;
+                    Done::GuardOnScreen
+                } else {
+                    Done::Nothing
                 }
             }
-            // The guard has no client to tell; what waits for its frames is sleep.
-            Mode::Guard { waiting } if !waiting.is_empty() => {
-                if shown {
-                    waiting.retain(|o| o != output);
-                }
-                if waiting.is_empty() {
-                    tracing::info!("the guard is on screen");
-                    self.lock_confirmed_for_sleep();
-                }
+            _ => Done::Nothing,
+        };
+        match done {
+            Done::Nothing => {}
+            Done::Confirm => self.confirm_lock(),
+            Done::GuardOnScreen => {
+                tracing::info!("the guard is on screen");
+                self.lock_confirmed_for_sleep();
             }
-            _ => {}
         }
     }
 
@@ -322,7 +404,7 @@ impl Hyalo {
             .filter(|o| self.backend.output_shows_frames(o))
             .collect();
         let nothing_to_show = waiting.is_empty();
-        self.lock.mode = Mode::Guard { waiting };
+        self.lock.mode = Mode::Guard { waiting, announced: nothing_to_show };
         self.lock.flag.store(true, Ordering::Release);
         self.let_go_of_input();
         self.ipc_broadcast_lock(true);
@@ -336,8 +418,12 @@ impl Hyalo {
     }
 
     /// The session has just become locked (a new lock, or the guard): whatever held the input
-    /// lets go of it — a drag, a menu's grab, a panel's grab — and the watch starts.
+    /// lets go of it — a drag, a menu's grab, a panel's grab — held keys and buttons are
+    /// forgotten (no repeat runs behind the lock screen, no release leaks either way), the
+    /// pointer focus is retargeted at once (the first click or scroll after locking must
+    /// not land on the app behind it), and the watch starts.
     fn let_go_of_input(&mut self) {
+        self.reset_key_tracking();
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.seat.get_pointer().unwrap();
         pointer.unset_grab(self, serial, smithay::backend::input::InputTime::now());
@@ -345,6 +431,7 @@ impl Hyalo {
         keyboard.unset_grab(self);
         self.end_focus_grab(true);
         self.set_keyboard_focus(None, serial);
+        self.refresh_pointer_focus();
         let token = self.loop_handle.insert_source(Timer::from_duration(WATCH_EVERY), |_, _, state| {
             if !state.lock.is_locked() {
                 state.lock.watch = None;
@@ -366,8 +453,11 @@ impl Hyalo {
         self.lock_confirmed_for_sleep();
     }
 
-    /// While locked, once a second: a lock whose client is gone gets a new one.
+    /// While locked, once a second: outputs are reconciled (an unplug that left no output
+    /// to vblank on still unwedges a pending confirmation), and a lock whose client is
+    /// gone gets a new one. The session stays hidden either way.
     fn watch_lock(&mut self) {
+        self.reconcile_lock_outputs();
         let dead = match &self.lock.mode {
             Mode::Locked { lock } => !lock.is_alive(),
             Mode::Pending { locker, .. } => !locker.ext_session_lock().is_alive(),
@@ -432,18 +522,15 @@ impl SessionLockHandler for Hyalo {
             .filter(|o| self.backend.output_shows_frames(o))
             .collect();
         tracing::info!(relock, outputs = waiting.len(), "locking the session");
-        let hold_until = (!relock).then(|| Instant::now() + HOLD_SESSION);
-        self.lock.mode = Mode::Pending { locker: confirmation, waiting, hold_until };
+        self.lock.mode = Mode::Pending { locker: confirmation, waiting };
         self.lock.flag.store(true, Ordering::Release);
 
-        if !relock {
+        if relock {
+            // Already locked, a new client taking over: the old lock surfaces are gone, so
+            // the pointer focus they held is retargeted now, not on the next motion.
+            self.refresh_pointer_focus();
+        } else {
             self.let_go_of_input();
-            // The hold's end must draw a frame even if nothing else asks for one: a lock client
-            // that never draws still gets the session hidden, and `locked` said.
-            let _ = self.loop_handle.insert_source(Timer::from_duration(HOLD_SESSION), |_, _, state| {
-                state.queue_redraw(None);
-                TimeoutAction::Drop
-            });
         }
         if matches!(&self.lock.mode, Mode::Pending { waiting, .. } if waiting.is_empty()) {
             // No output shows frames (all off, or another VT is active): nothing to wait for.
@@ -461,9 +548,13 @@ impl SessionLockHandler for Hyalo {
         if let Some(token) = self.lock.watch.take() {
             self.loop_handle.remove(token);
         }
-        // The keyboard back to the window that had it.
+        // Held keys and buttons from the lock screen are forgotten, so their releases do
+        // not leak into the session; the keyboard back to the window that had it, and the
+        // pointer focus to what is under the pointer now, not the dead lock surface.
+        self.reset_key_tracking();
         self.set_keyboard_focus(None, SERIAL_COUNTER.next_serial());
         self.restore_keyboard_focus();
+        self.refresh_pointer_focus();
         self.ipc_broadcast_lock(false);
         self.queue_redraw(None);
     }
@@ -482,10 +573,16 @@ impl SessionLockHandler for Hyalo {
         }
         if let Some(geo) = self.space.output_geometry(&output) {
             surface.with_pending_state(|s| s.size = Some((geo.size.w as u32, geo.size.h as u32).into()));
+            surface.send_configure();
         }
         self.lock.surfaces.retain(|(o, _)| o != &output);
         self.lock.surfaces.push((output.clone(), surface));
         self.focus_lock_surface();
+        // The pointer may already be resting on this output: its focus is the lock
+        // surface from now, so a click without motion reaches it (and only it). An output
+        // that appeared during the lock is waited for from here too.
+        self.reconcile_lock_outputs();
+        self.refresh_pointer_focus();
         self.queue_redraw(Some(&output));
     }
 }

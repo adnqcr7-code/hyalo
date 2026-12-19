@@ -1,11 +1,12 @@
 //! Tiling layouts: how the tiled windows of one workspace share its area.
 //!
 //! A layout only knows window ids and rectangles — no Wayland, no Smithay state — so each one
-//! is tested on its own, and a new one is a new file here plus a line in `new`. Floating,
-//! fullscreen and maximized windows are not the layout's business: the window manager takes
-//! a window out of the layout when it stops being tiled and puts it back when it is tiled
-//! again. Dwindle is the only layout today (the owner's call, #682); the trait is how others
-//! join it.
+//! is tested on its own, and a new one is a new file here plus a line in `new`. Floating and
+//! minimized windows are not the layout's business: the window manager takes a window out of
+//! the layout when it stops being tiled (or is minimized) and puts it back when it is tiled
+//! again (or restored). A tiled window that goes fullscreen or maximized KEEPS its tile under
+//! that state, so leaving it lands back in the layout it never left. Dwindle is the only
+//! layout today (the owner's call, #682); the trait is how others join it.
 
 pub mod dwindle;
 

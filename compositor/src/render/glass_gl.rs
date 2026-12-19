@@ -528,21 +528,28 @@ pub fn fused_envelope(members: &[&Shape]) -> Option<(Rectangle<f64, Physical>, f
 /// How `draw` paints `shapes`, in their order: each shape on its own, or a fusion group as ONE
 /// draw at the place of its first member. Indices into `shapes`.
 pub fn draw_plan(shapes: &[Shape]) -> Vec<Vec<usize>> {
+    // One pass to gather each fusion group's members, not a scan of every
+    // shape for every group (#18).
+    let mut groups: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+    for (i, s) in shapes.iter().enumerate() {
+        if let Some((g, _)) = s.fusion {
+            groups.entry(g).or_default().push(i);
+        }
+    }
     let mut plan: Vec<Vec<usize>> = Vec::new();
-    let mut seen: Vec<u32> = Vec::new();
     for (i, s) in shapes.iter().enumerate() {
         match s.fusion {
-            Some((g, _)) if !seen.contains(&g) => {
-                seen.push(g);
-                let members: Vec<usize> =
-                    (i..shapes.len()).filter(|&j| shapes[j].fusion.map(|f| f.0) == Some(g)).collect();
-                let mut chunks = members.chunks(FUSE_MAX);
-                if let Some(first) = chunks.next() {
-                    plan.push(first.to_vec());
+            Some((g, _)) => {
+                // The group is drawn at its first member's place, the rest
+                // of its members where they were.
+                if let Some(members) = groups.remove(&g) {
+                    let mut chunks = members.chunks(FUSE_MAX);
+                    if let Some(first) = chunks.next() {
+                        plan.push(first.to_vec());
+                    }
+                    plan.extend(chunks.flatten().map(|&j| vec![j]));
                 }
-                plan.extend(chunks.flatten().map(|&j| vec![j]));
             }
-            Some(_) => {}
             None => plan.push(vec![i]),
         }
     }
@@ -643,15 +650,28 @@ pub struct Outer {
     pub exponent: f64,
 }
 
-#[derive(Clone, Copy)]
+/// A compiled program and where its uniforms are. The locations are looked up
+/// once and kept: a shape's draw sets some twenty uniforms, and asking the
+/// driver for each by name on every shape of every frame was the glass's
+/// steady cost (#18). A location is the program's for its whole life — a
+/// recompiled dev shader is a new `Program` with an empty cache.
+#[derive(Clone)]
 pub(super) struct Program {
     pub(super) id: u32,
     pub(super) pos: u32,
+    locs: Rc<RefCell<std::collections::HashMap<&'static [u8], i32>>>,
 }
 
 impl Program {
-    pub(super) unsafe fn loc(&self, gl: &Gles2, name: &std::ffi::CStr) -> i32 {
-        unsafe { gl.GetUniformLocation(self.id, name.as_ptr()) }
+    pub(super) unsafe fn loc(&self, gl: &Gles2, name: &'static std::ffi::CStr) -> i32 {
+        if let Some(loc) = self.locs.borrow().get(name.to_bytes()) {
+            return *loc;
+        }
+        // Safety: the caller has this program's context current, as for the draw
+        // the location is for.
+        let loc = unsafe { gl.GetUniformLocation(self.id, name.as_ptr()) };
+        self.locs.borrow_mut().insert(name.to_bytes(), loc);
+        loc
     }
 }
 
@@ -684,16 +704,23 @@ fn parse_lab_params(src: &str) -> [f32; 16] {
 /// GL objects that belong to one GL context: compiled once, shared by every glass drawn in
 /// it. Kept in the EGL context's user data.
 pub(super) struct Programs {
-    down: Program,
-    up: Program,
-    last: Cell<Program>,
-    ink: Program,
+    /// Which GL context these belong to, for the texture accounting
+    /// (render/stats.rs): GL names repeat across contexts.
+    pub(super) id: u64,
+    // Each program, or None where the driver would not compile it: that piece
+    // of the glass is simply not drawn and the session goes on, as the
+    // rounded-corner shader already degrades (render/window.rs). A built-in
+    // shader a low-end driver rejects must not take the desktop with it (S3).
+    down: Option<Program>,
+    up: Option<Program>,
+    last: RefCell<Option<Program>>,
+    ink: Option<Program>,
     /// The shadow under the glass (render/scrim.rs).
-    pub(super) scrim: Program,
+    pub(super) scrim: Option<Program>,
     /// A window's controls (render/controls.rs).
-    pub(super) controls: Program,
+    pub(super) controls: Option<Program>,
     /// A window's line and shadow (render/decor.rs).
-    pub(super) decor: Program,
+    pub(super) decor: Option<Program>,
     /// The measurement's target: MEASURE_WIDTH × 1, one texel per box. Made on first use.
     ink_target: std::cell::Cell<(u32, u32)>,
     pub(super) vbo: u32,
@@ -761,17 +788,16 @@ pub(super) unsafe fn try_compile(gl: &Gles2, vs: &str, fs: &str) -> Result<Progr
             return Err(err);
         }
         let pos = gl.GetAttribLocation(id, c"pos".as_ptr()) as u32;
-        Ok(Program { id, pos })
+        Ok(Program { id, pos, locs: Default::default() })
     }
 }
 
-pub(super) unsafe fn compile(gl: &Gles2, vs: &str, fs: &str) -> Program {
-    unsafe {
-        match try_compile(gl, vs, fs) {
-            Ok(p) => p,
-            Err(e) => panic!("glass shader: {e}"),
-        }
-    }
+/// A built-in shader, compiled once per GL context: None, logged once here,
+/// where the driver rejects it — what it would have drawn is not drawn (S3).
+pub(super) unsafe fn compile(gl: &Gles2, name: &str, vs: &str, fs: &str) -> Option<Program> {
+    unsafe { try_compile(gl, vs, fs) }
+        .map_err(|err| tracing::error!(%err, shader = name, "a built-in shader did not compile: it is not drawn"))
+        .ok()
 }
 
 impl Programs {
@@ -795,8 +821,9 @@ impl Programs {
             let fs_src = format!("#version 100\nprecision highp float;\n{LAB_ON}{UP_COMMON}{src}");
             match unsafe { try_compile(gl, VS_FINAL, &fs_src) } {
                 Ok(program) => {
-                    unsafe { gl.DeleteProgram(self.last.get().id) };
-                    self.last.set(program);
+                    if let Some(old) = self.last.borrow_mut().replace(program) {
+                        unsafe { gl.DeleteProgram(old.id) };
+                    }
                     eprintln!("glass dev shader reloaded: {}", shader_path.display());
                 }
                 Err(err) => eprintln!("glass dev shader compile error: {err}"),
@@ -828,14 +855,16 @@ impl Programs {
                 params_mtime: Cell::new(None),
                 params: Cell::new([0.0f32; 16]),
             });
+            static NEXT_CONTEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let progs = Self {
-                down: compile(gl, VS_PASS, FS_DOWN),
-                up: compile(gl, VS_PASS, &up_fs),
-                last: Cell::new(compile(gl, VS_FINAL, &last_fs)),
-                ink: compile(gl, VS_PASS, FS_INK),
-                scrim: compile(gl, VS_FINAL, super::scrim::FS_SCRIM),
-                controls: compile(gl, VS_FINAL, super::controls::FS_CONTROLS),
-                decor: compile(gl, VS_FINAL, super::decor::FS_DECOR),
+                id: NEXT_CONTEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                down: compile(gl, "glass down-sample", VS_PASS, FS_DOWN),
+                up: compile(gl, "glass up-sample", VS_PASS, &up_fs),
+                last: RefCell::new(compile(gl, "glass final", VS_FINAL, &last_fs)),
+                ink: compile(gl, "glass ink", VS_PASS, FS_INK),
+                scrim: compile(gl, "veil and shadow", VS_FINAL, super::scrim::FS_SCRIM),
+                controls: compile(gl, "window controls", VS_FINAL, super::controls::FS_CONTROLS),
+                decor: compile(gl, "window line and shadow", VS_FINAL, super::decor::FS_DECOR),
                 ink_target: Default::default(),
                 vbo,
                 trash: Default::default(),
@@ -855,7 +884,7 @@ impl Programs {
                     gl.DeleteFramebuffers(1, &fbo);
                 }
                 gl.DeleteTextures(1, &tex);
-                super::stats::texture_free(tex);
+                super::stats::texture_free(self.id, tex);
             }
         }
     }
@@ -962,7 +991,7 @@ pub fn formed_blur(offset: f32, passes: usize, formed: f32) -> (usize, f32, f32)
 }
 
 impl Cache {
-    unsafe fn ensure(&mut self, gl: &Gles2, size: (i32, i32), levels: usize, trash: &Trash) {
+    unsafe fn ensure(&mut self, gl: &Gles2, context: u64, size: (i32, i32), levels: usize, trash: &Trash) {
         unsafe {
             let fits = self.levels.first().is_some_and(|l| (l.w, l.h) == size);
             if !fits {
@@ -979,7 +1008,7 @@ impl Cache {
                 gl.TexImage2D(
                     ffi::TEXTURE_2D, 0, format as i32, w, h, 0, format, ffi::UNSIGNED_BYTE, std::ptr::null(),
                 );
-                super::stats::texture_alloc(tex, w as u64 * h as u64 * if k == 0 { 3 } else { 4 });
+                super::stats::texture_alloc(context, tex, w as u64 * h as u64 * if k == 0 { 3 } else { 4 });
                 for (p, v) in [
                     (ffi::TEXTURE_MIN_FILTER, ffi::LINEAR),
                     (ffi::TEXTURE_MAG_FILTER, ffi::LINEAR),
@@ -1001,7 +1030,7 @@ impl Cache {
 }
 
 /// `slot` as a render target of `w`×`h` (RGBA, linear, clamped), reallocated if it is not.
-unsafe fn ensure_target(gl: &Gles2, slot: &mut Option<Level>, w: i32, h: i32, trash: &Trash) {
+unsafe fn ensure_target(gl: &Gles2, context: u64, slot: &mut Option<Level>, w: i32, h: i32, trash: &Trash) {
     unsafe {
         if slot.as_ref().is_some_and(|l| (l.w, l.h) == (w, h)) {
             return;
@@ -1013,7 +1042,7 @@ unsafe fn ensure_target(gl: &Gles2, slot: &mut Option<Level>, w: i32, h: i32, tr
         gl.GenTextures(1, &mut tex);
         gl.BindTexture(ffi::TEXTURE_2D, tex);
         gl.TexImage2D(ffi::TEXTURE_2D, 0, ffi::RGBA as i32, w, h, 0, ffi::RGBA, ffi::UNSIGNED_BYTE, std::ptr::null());
-        super::stats::texture_alloc(tex, w as u64 * h as u64 * 4);
+        super::stats::texture_alloc(context, tex, w as u64 * h as u64 * 4);
         for (p, v) in [
             (ffi::TEXTURE_MIN_FILTER, ffi::LINEAR),
             (ffi::TEXTURE_MAG_FILTER, ffi::LINEAR),
@@ -1117,6 +1146,13 @@ pub unsafe fn capture(
         let progs = programs(gl, user_data);
         progs.empty_trash(gl);
         cache.valid = false;
+        // Without its blur programs there is no glass to capture (S3): the
+        // surface's content still draws, over the backdrop as it is. Nor
+        // without the final program to draw the capture with.
+        let (Some(down), Some(up)) = (&progs.down, &progs.up) else { return };
+        if progs.last.borrow().is_none() {
+            return;
+        }
         let Some(region_fb) = map.rect_to_fb(region) else { return };
         if passes == 0 {
             return;
@@ -1127,7 +1163,7 @@ pub unsafe fn capture(
         let mut vp = [0i32; 4];
         gl.GetIntegerv(ffi::VIEWPORT, vp.as_mut_ptr());
 
-        cache.ensure(gl, (region_fb.size.w, region_fb.size.h), passes + 1, &progs.trash);
+        cache.ensure(gl, progs.id, (region_fb.size.w, region_fb.size.h), passes + 1, &progs.trash);
         cache.region_fb = region_fb;
         cache.generation += 1;
         cache.passes = run_passes;
@@ -1138,8 +1174,8 @@ pub unsafe fn capture(
         cache.soft_offset = soft.unwrap_or(0.0);
         if cache.mixed {
             let (w1, h1) = (cache.levels[1].w, cache.levels[1].h);
-            ensure_target(gl, &mut cache.mid, w1, h1, &progs.trash);
-            ensure_target(gl, &mut cache.soft, w1, h1, &progs.trash);
+            ensure_target(gl, progs.id, &mut cache.mid, w1, h1, &progs.trash);
+            ensure_target(gl, progs.id, &mut cache.soft, w1, h1, &progs.trash);
         }
 
         // 1. The region, out of the frame, into level 0.
@@ -1177,8 +1213,8 @@ pub unsafe fn capture(
 
         let chain = |passes: usize, offset: f32, mixed: bool| {
             // 2. Down: level 0 → … → level n.
-            set_quad(&progs.down, offset);
-            let d = &progs.down;
+            set_quad(down, offset);
+            let d = down;
             gl.Uniform1f(d.loc(gl, c"contrast"), finish.contrast);
             gl.Uniform1f(d.loc(gl, c"brightness"), finish.brightness);
             gl.Uniform1f(d.loc(gl, c"vibrancy"), finish.vibrancy);
@@ -1187,27 +1223,27 @@ pub unsafe fn capture(
             set_unshadow(gl, d, map, region_fb, unshadow);
             for k in 1..=passes {
                 gl.Uniform1f(d.loc(gl, c"prepare"), (k == 1) as i32 as f32);
-                pass(&progs.down, &levels[k - 1], used(k - 1), &levels[k], used(k));
+                pass(down, &levels[k - 1], used(k - 1), &levels[k], used(k));
             }
             // The soft copy (`BlurMix::SOFT`): one down-sample of level 0, at its own offset.
             if let (true, Some(sl)) = (mixed, soft_level) {
                 gl.Uniform1f(d.loc(gl, c"offset"), cache.soft_offset);
                 gl.Uniform1f(d.loc(gl, c"prepare"), 1.0);
-                pass(&progs.down, &levels[0], used(0), sl, used(1));
+                pass(down, &levels[0], used(0), sl, used(1));
             }
-            gl.DisableVertexAttribArray(progs.down.pos);
+            gl.DisableVertexAttribArray(down.pos);
             // The middle copy (`BlurMix::MID_PASSES`, one pass fewer than the chain while the
             // glass forms): the same down-samples, up from one level lower, BEFORE the chain's
             // own up-samples overwrite them. Its last up-sample, like the chain's, is `draw`'s.
             if let (true, Some(m)) = (mixed, mid) {
                 let top = passes.saturating_sub(1).min(BlurMix::MID_PASSES);
                 if top >= 2 {
-                    set_quad(&progs.up, offset);
+                    set_quad(up, offset);
                     for k in (2..top).rev() {
-                        pass(&progs.up, &levels[k + 1], used(k + 1), &levels[k], used(k));
+                        pass(up, &levels[k + 1], used(k + 1), &levels[k], used(k));
                     }
-                    pass(&progs.up, &levels[2], used(2), m, used(1));
-                    gl.DisableVertexAttribArray(progs.up.pos);
+                    pass(up, &levels[2], used(2), m, used(1));
+                    gl.DisableVertexAttribArray(up.pos);
                 } else {
                     // One pass (or none): level 1 as the down-sample left it.
                     gl.BindFramebuffer(ffi::FRAMEBUFFER, levels[1].fbo);
@@ -1216,11 +1252,11 @@ pub unsafe fn capture(
                 }
             }
             // 3. Up: level n → … → level 1. The last up-sample, to full size, is `draw`'s.
-            set_quad(&progs.up, offset);
+            set_quad(up, offset);
             for k in (1..passes).rev() {
-                pass(&progs.up, &levels[k + 1], used(k + 1), &levels[k], used(k));
+                pass(up, &levels[k + 1], used(k + 1), &levels[k], used(k));
             }
-            gl.DisableVertexAttribArray(progs.up.pos);
+            gl.DisableVertexAttribArray(up.pos);
         };
         // While the glass forms, the full blur first, its level 1 set aside for the measurement.
         let keep_full = measure_full && (run_passes, run_offset) != (passes, offset);
@@ -1237,7 +1273,7 @@ pub unsafe fn capture(
                 gl.TexImage2D(
                     ffi::TEXTURE_2D, 0, ffi::RGBA as i32, l1.w, l1.h, 0, ffi::RGBA, ffi::UNSIGNED_BYTE, std::ptr::null(),
                 );
-                super::stats::texture_alloc(tex, l1.w as u64 * l1.h as u64 * 4);
+                super::stats::texture_alloc(progs.id, tex, l1.w as u64 * l1.h as u64 * 4);
                 for (p, v) in [
                     (ffi::TEXTURE_MIN_FILTER, ffi::LINEAR),
                     (ffi::TEXTURE_MAG_FILTER, ffi::LINEAR),
@@ -1302,7 +1338,8 @@ pub unsafe fn draw(
         if let Some(dev) = &progs.dev {
             progs.poll_dev_reload(gl, dev);
         }
-        let p = progs.last.get();
+        // No final program, no glass drawn (S3); the content above it stands.
+        let Some(p) = progs.last.borrow().clone() else { return };
         gl.Enable(ffi::BLEND);
         gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA);
         gl.BindBuffer(ffi::ARRAY_BUFFER, progs.vbo);
@@ -1358,6 +1395,9 @@ pub unsafe fn draw(
             }
         }
         super::stats::count(|c| c.draws += 1);
+        // The washes that show at all, once: each shape then only asks which
+        // of them reach it, not which of a client's whole list are faded out.
+        let states: Vec<&StatePx> = states.iter().filter(|w| w.wash[3] > 0.0).collect();
         for members in draw_plan(shapes) {
             let s = &shapes[members[0]];
             let fused = members.len() > 1;
@@ -1469,7 +1509,7 @@ pub unsafe fn draw(
             let mut washes = [0f32; 4 * STATE_MAX];
             let mut radii = [0f32; STATE_MAX];
             let mut n = 0;
-            for w in states.iter().filter(|w| w.wash[3] > 0.0 && w.rect.overlaps(sr)).take(STATE_MAX) {
+            for w in states.iter().filter(|w| w.rect.overlaps(sr)).take(STATE_MAX) {
                 rects[4 * n..4 * n + 4].copy_from_slice(&[w.rect.loc.x as f32, w.rect.loc.y as f32, w.rect.size.w as f32, w.rect.size.h as f32]);
                 washes[4 * n..4 * n + 4].copy_from_slice(&w.wash);
                 radii[n] = w.radius as f32;
@@ -1565,6 +1605,8 @@ pub unsafe fn measure_ink(
         let mut prev_fbo = 0;
         gl.GetIntegerv(ffi::FRAMEBUFFER_BINDING, &mut prev_fbo);
         let progs = programs(gl, user_data);
+        // No ink program: nothing is measured, the ink keeps its last answer.
+        let Some(p) = &progs.ink else { return };
         let (tex, fbo) = match progs.ink_target.get() {
             (0, _) => {
                 let (mut tex, mut fbo) = (0, 0);
@@ -1596,7 +1638,6 @@ pub unsafe fn measure_ink(
         gl.Disable(ffi::SCISSOR_TEST);
         gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
         gl.Viewport(0, 0, MEASURE_WIDTH as i32, 1);
-        let p = &progs.ink;
         gl.UseProgram(p.id);
         gl.BindBuffer(ffi::ARRAY_BUFFER, progs.vbo);
         gl.EnableVertexAttribArray(p.pos);
@@ -1775,6 +1816,18 @@ mod tests {
         // Normal: output (x, y) → ndc (2x/w - 1, 2y/h - 1); Flipped180 negates y.
         let s = if flip_y { -1.0 } else { 1.0 };
         [2.0 / w, 0.0, 0.0, 0.0, s * 2.0 / h, 0.0, -1.0, -s, 1.0]
+    }
+
+    #[test]
+    fn a_program_s_uniform_locations_are_looked_up_once_and_shared_by_its_clones() {
+        // `loc` fills this cache from the driver on first use; every later
+        // draw of every shape reads it instead of asking by name (#18).
+        let p = Program { id: 7, pos: 0, locs: Default::default() };
+        p.locs.borrow_mut().insert(c"rect".to_bytes(), 3);
+        let q = p.clone();
+        assert_eq!(q.locs.borrow().get(c"rect".to_bytes()), Some(&3));
+        q.locs.borrow_mut().insert(c"radius".to_bytes(), 4);
+        assert_eq!(p.locs.borrow().get(c"radius".to_bytes()), Some(&4), "one cache per program");
     }
 
     #[test]

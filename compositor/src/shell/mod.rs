@@ -315,7 +315,11 @@ impl Hyalo {
         if let Some(PopupKind::Xdg(xdg)) = self.popups.find_popup(surface) {
             if !xdg.is_initial_configure_sent() {
                 self.unconstrain_popup(&xdg);
-                xdg.send_configure().expect("initial configure failed");
+                if let Err(err) = xdg.send_configure() {
+                    // A client that disconnected mid-commit must not take the session
+                    // with it (S12): the popup simply never gets its configure.
+                    tracing::warn!(?err, "initial popup configure failed");
+                }
             } else if popup_geometry_changed(&xdg) {
                 // A repaint is not a placement change. Only this popup's
                 // descendants depend on its newly committed configured geometry.

@@ -18,7 +18,7 @@ pub fn run(path: Option<PathBuf>, rx: mpsc::Receiver<Save>, tx: Sender<Event>) {
             Ok(bytes) => serde_json::from_slice::<Profiles>(&bytes)
                 .map_err(|e| e.to_string())
                 .and_then(|p| {
-                    if p.version == 1 {
+                    if p.version == 1 || p.version == 2 {
                         Ok(p)
                     } else {
                         Err("unsupported display profile version".into())
@@ -29,11 +29,7 @@ pub fn run(path: Option<PathBuf>, rx: mpsc::Receiver<Save>, tx: Sender<Event>) {
         })
         .unwrap_or_else(|| Ok(Profiles::default()));
     let blocked = loaded.as_ref().err().cloned().unwrap_or_default();
-    let _ = tx.send(Event::Loaded(
-        loaded.unwrap_or_default(),
-        crate::config::display_overrides().unwrap_or_default(),
-        blocked.clone(),
-    ));
+    let _ = tx.send(Event::Loaded(loaded.unwrap_or_default(), blocked.clone()));
     for save in rx {
         let result = if !blocked.is_empty() {
             Err(format!("profile file was not loaded; refusing to overwrite: {blocked}"))

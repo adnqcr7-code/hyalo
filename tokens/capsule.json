@@ -1,0 +1,16 @@
+{
+  "default": {
+    "height": 24.0,
+    "button": 16.0,
+    "edge": 4.0,
+    "gap": 8.0,
+    "glyph": {
+      "size": 14.0,
+      "stroke": 1.6,
+      "minimizeHalf": 3.5,
+      "maximizeHalf": 3.7,
+      "maximizeRadius": 1.6,
+      "closeHalf": 3.0
+    }
+  }
+}

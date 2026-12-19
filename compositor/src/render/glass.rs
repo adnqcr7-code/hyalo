@@ -91,7 +91,7 @@ impl GlassElement {
         when: std::time::Instant,
     ) -> Vec<GlassElement> {
         let Some(current) = material::presented(surface, when) else { return Vec::new() };
-        Self::for_material(surface, Whose::Client, &current, location, scale, output_size)
+        Self::for_material(surface, Whose::Client, &current, location.to_f64(), scale, output_size)
     }
 
     /// The glass elements of `current`, a material of `surface`'s (its client's, or one Hyalo
@@ -100,7 +100,8 @@ impl GlassElement {
         surface: &WlSurface,
         whose: Whose,
         current: &material::Current,
-        location: Point<i32, Physical>,
+        // Output pixels, exact: a capsule's corner need not be a whole pixel.
+        location: Point<f64, Physical>,
         scale: Scale<f64>,
         output_size: smithay::utils::Size<i32, Physical>,
     ) -> Vec<GlassElement> {
@@ -127,7 +128,7 @@ impl GlassElement {
                 .map(|b| glass_gl::InkBox {
                     id: b.id,
                     rect: Rectangle::new(
-                        location.to_f64() + Point::from((b.x * scale.x, b.y * scale.y)),
+                        location + Point::from((b.x * scale.x, b.y * scale.y)),
                         (b.w * scale.x, b.h * scale.y).into(),
                     ),
                 })
@@ -142,7 +143,7 @@ impl GlassElement {
             clip: None,
         };
         let px = |x: f64, y: f64, w: f64, h: f64| {
-            Rectangle::<f64, Physical>::new(location.to_f64() + Point::from((x * scale.x, y * scale.y)), (w * scale.x, h * scale.y).into())
+            Rectangle::<f64, Physical>::new(location + Point::from((x * scale.x, y * scale.y)), (w * scale.x, h * scale.y).into())
         };
         // The washes over the glass, as they show now (`material::presented`): only where the
         // compositor paints it.
@@ -241,6 +242,14 @@ impl GlassElement {
         output_size: smithay::utils::Size<i32, Physical>,
         surface: &WlSurface,
     ) -> Option<GlassElement> {
+        // As in `groups`: a NaN or absurd blur from config draws no backdrop
+        // rather than poisoning the capture, and passes are capped where the
+        // protocol caps them.
+        if ![rect.loc.x, rect.loc.y, rect.size.w, rect.size.h, radius, offset].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let offset = offset.clamp(0.0, 256.0);
+        let passes = passes.min(8);
         let reach = offset * 2f64.powi(passes as i32 + 1);
         let grown = Rectangle::<f64, Physical>::new(rect.loc - Point::from((reach, reach)), (rect.size.w + 2.0 * reach, rect.size.h + 2.0 * reach).into());
         let region = grown.to_i32_round::<i32>().intersection(Rectangle::from_size(output_size))?;
@@ -445,6 +454,25 @@ pub(super) fn forming_id(memo: &UserDataMap, id: &Id, commit: CommitCounter, k: 
 /// Two shapes formed this alike (#764) share a blur: an animation moves a pane's shapes together.
 const FORMED_ALIKE: f32 = 0.01;
 
+
+/// Whether a shape's geometry is fit to draw: every number the shader and the
+/// grouping read is finite and of a size an output could hold. One that is
+/// not is dropped by `groups` rather than poisoning its group (#18).
+fn finite_shape(s: &glass_gl::Shape) -> bool {
+    let rect = |r: &Rectangle<f64, Physical>| {
+        [r.loc.x, r.loc.y, r.size.w, r.size.h].iter().all(|v| v.is_finite() && v.abs() <= 1_000_000.0)
+    };
+    rect(&s.rect)
+        && s.clip.as_ref().is_none_or(rect)
+        && s.pointer.as_ref().is_none_or(|p| rect(&p.bounds))
+        && [s.radius, s.exponent, s.opacity as f64, s.refraction, s.fusion_merge]
+            .iter()
+            .all(|v| v.is_finite())
+        && s.fusion.is_none_or(|(_, spacing)| spacing.is_finite())
+        && s.grade.iter().all(|v| v.is_finite())
+        && [s.tone.tone, s.tone.wash, s.tone.ambient].iter().flatten().all(|v| v.is_finite())
+}
+
 /// A material's shapes in output pixels, grouped where their blur reaches overlap, each group
 /// with the region it blurs — its bounds grown by how far the kawase chain reaches — and the
 /// blur it is resolved with. Shapes blurred alike only (`set_shape_blur`): one pyramid has one
@@ -452,12 +480,22 @@ const FORMED_ALIKE: f32 = 0.01;
 fn groups(
     size: smithay::utils::Size<i32, Physical>,
     scale: Scale<f64>,
-    location: Point<i32, Physical>,
+    location: Point<f64, Physical>,
     m: &material::MaterialState,
 ) -> Vec<(Rectangle<i32, Physical>, Vec<glass_gl::Shape>, material::Blur)> {
     // The refractive edge reads the backdrop from INSIDE the shape (glass_gl.rs), so this is all.
     let reach_of = |b: material::Blur| b.size * scale.x * 2f64.powi(b.passes as i32 + 1);
-    let blur_at = |s: &glass_gl::Shape| m.blur_of(&m.shapes[s.index]);
+    // A blur as the renderer will run it: the protocol caps passes at 8, but a
+    // size can still arrive NaN or absurd (`set_blur` does not clamp it), and
+    // one NaN reach poisoned its whole group's bounds (#18). Guarded here, at
+    // the last place every material passes through.
+    let blur_at = |s: &glass_gl::Shape| {
+        let b = m.blur_of(&m.shapes[s.index]);
+        material::Blur {
+            size: if b.size.is_finite() { b.size.clamp(0.0, 256.0) } else { 0.0 },
+            passes: b.passes.min(8),
+        }
+    };
     let grow_by = |r: &Rectangle<f64, Physical>, reach: f64| {
         Rectangle::<f64, Physical>::new(
             r.loc - Point::from((reach, reach)),
@@ -468,10 +506,19 @@ fn groups(
         .shapes
         .iter()
         .enumerate()
+        // Before any Smithay Size is built from the client's numbers: a NaN or
+        // negative size asserts inside Size::from, so the finite check has to
+        // come first, not after construction (#18).
+        .filter(|(_, s)| {
+            [s.x, s.y, s.w, s.h].iter().all(|v| v.is_finite())
+                && s.w >= 0.0
+                && s.h >= 0.0
+                && s.clip.is_none_or(|c| c.iter().all(|v| v.is_finite()) && c[2] >= 0.0 && c[3] >= 0.0)
+        })
         .map(|(index, s)| glass_gl::Shape {
             index,
             rect: Rectangle::new(
-                location.to_f64() + Point::from((s.x * scale.x, s.y * scale.y)),
+                location + Point::from((s.x * scale.x, s.y * scale.y)),
                 (s.w * scale.x, s.h * scale.y).into(),
             ),
             radius: s.radius * scale.x,
@@ -479,7 +526,7 @@ fn groups(
             opacity: s.opacity as f32,
             clip: s.clip.map(|c| {
                 Rectangle::new(
-                    location.to_f64() + Point::from((c[0] * scale.x, c[1] * scale.y)),
+                    location + Point::from((c[0] * scale.x, c[1] * scale.y)),
                     (c[2] * scale.x, c[3] * scale.y).into(),
                 )
             }),
@@ -493,7 +540,7 @@ fn groups(
             grade: s.grade.map_or([1.0, 1.0], |g| [g[0] as f32, g[1] as f32]),
             pointer: s.pointer.and_then(|p| {
                 let at = |q: [f64; 2]| {
-                    let o = location.to_f64() + Point::from((q[0] * scale.x, q[1] * scale.y));
+                    let o = location + Point::from((q[0] * scale.x, q[1] * scale.y));
                     [o.x, o.y]
                 };
                 glass_gl::PointerPx::new(
@@ -501,7 +548,17 @@ fn groups(
                 )
             }),
         })
+        // A shape whose geometry is not finite (a NaN size, say) is dropped
+        // alone: merged into its group's bounds it took the whole group's
+        // glass with it (#18). The rest of the material draws as before.
+        .filter(finite_shape)
         .collect();
+    // Each shape's blur and the bounds its blur reaches, worked out once:
+    // the grouping below asks after every pair that could meet, and asking
+    // the material again for each was the quadratic part (#18).
+    let blurs: Vec<material::Blur> = shapes.iter().map(&blur_at).collect();
+    let grown: Vec<Rectangle<f64, Physical>> =
+        shapes.iter().zip(&blurs).map(|(s, b)| grow_by(&s.bounds(), reach_of(*b))).collect();
     let mut root: Vec<usize> = (0..shapes.len()).collect();
     fn find(g: &mut [usize], mut i: usize) -> usize {
         while g[i] != i {
@@ -510,29 +567,56 @@ fn groups(
         }
         i
     }
-    let grow = |s: &glass_gl::Shape| grow_by(&s.bounds(), reach_of(blur_at(s)));
-    for a in 0..shapes.len() {
-        for b in a + 1..shapes.len() {
-            // A fusion group is one silhouette: one element, whatever lies between its shapes.
-            let fused = shapes[a].fusion.is_some() && shapes[a].fusion.map(|f| f.0) == shapes[b].fusion.map(|f| f.0);
+    let union = |root: &mut Vec<usize>, a: usize, b: usize| {
+        let (ra, rb) = (find(root, a), find(root, b));
+        if ra != rb {
+            root[ra] = rb;
+        }
+    };
+    // A fusion group is one silhouette: one element, whatever lies between
+    // its shapes — joined by name, without asking after pairs.
+    let mut fusion_first: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for (i, s) in shapes.iter().enumerate() {
+        if let Some((g, _)) = s.fusion {
+            match fusion_first.get(&g) {
+                Some(&first) => union(&mut root, first, i),
+                None => {
+                    fusion_first.insert(g, i);
+                }
+            }
+        }
+    }
+    // The rest meet only where their blurs' reaches overlap: swept left to
+    // right, a shape is asked only against those still reaching its left
+    // edge, not against every shape the client declared (#18). (Shapes all
+    // reaching across the whole output still meet pairwise; the protocol's
+    // cap on shapes is what bounds that, not this.)
+    let mut order: Vec<usize> = (0..shapes.len()).collect();
+    order.sort_by(|&a, &b| grown[a].loc.x.total_cmp(&grown[b].loc.x));
+    let mut active: Vec<usize> = Vec::new();
+    for &b in &order {
+        active.retain(|&a| grown[a].loc.x + grown[a].size.w > grown[b].loc.x);
+        for &a in &active {
             // A pane forming (#764) has a blur of its own, its reach growing: it shares no
             // pyramid with panes at rest beside it (the Control Center under the bar's capsules).
             let formed_alike = (shapes[a].opacity - shapes[b].opacity).abs() < FORMED_ALIKE;
-            let blurred_alike = blur_at(&shapes[a]) == blur_at(&shapes[b]);
-            if fused || (formed_alike && blurred_alike && grow(&shapes[a]).overlaps(grow(&shapes[b]))) {
-                let (ra, rb) = (find(&mut root, a), find(&mut root, b));
-                root[ra] = rb;
+            if formed_alike && blurs[a] == blurs[b] && grown[a].overlaps(grown[b]) {
+                union(&mut root, a, b);
             }
         }
+        active.push(b);
     }
     let mut by_root: std::collections::BTreeMap<usize, Vec<glass_gl::Shape>> = Default::default();
     for (i, s) in shapes.into_iter().enumerate() {
         let r = find(&mut root, i);
         by_root.entry(r).or_default().push(s);
     }
+    // In the order the old pairwise grouping drew them — by each group's
+    // last shape — so overlapping groups keep their stacking.
+    let mut by_root: Vec<Vec<glass_gl::Shape>> = by_root.into_values().collect();
+    by_root.sort_by_key(|g| g.iter().map(|s| s.index).max().unwrap_or(0));
     // Forming groups LAST — drawn first, below the rest of the surface's glass — so what a forming
     // pane captures never holds a neighbour's finished glass.
-    let mut by_root: Vec<Vec<glass_gl::Shape>> = by_root.into_values().collect();
     by_root.sort_by_key(|g| g.iter().all(|s| s.opacity >= 1.0) as u8 ^ 1);
     by_root
         .into_iter()
@@ -573,7 +657,7 @@ mod tests {
             blur_passes: 2,
             ..Default::default()
         };
-        let g = groups((2560, 1440).into(), Scale::from(1.0), Point::from((0, 0)), &m);
+        let g = groups((2560, 1440).into(), Scale::from(1.0), Point::from((0.0, 0.0)), &m);
         let blurs: Vec<_> = g.iter().map(|(_, s, b)| (s.iter().map(|s| s.index).collect::<Vec<_>>(), *b)).collect();
         assert_eq!(blurs.len(), 2, "the menu alone, the capsules together: {blurs:?}");
         assert!(blurs.contains(&(vec![1], wide)));
@@ -594,11 +678,56 @@ mod tests {
             glass: Some(material::Glass { refraction: 10.0, rim: 1.0 }),
             ..Default::default()
         };
-        let g = groups((2560, 1440).into(), Scale::from(1.0), Point::from((0, 0)), &m);
+        let g = groups((2560, 1440).into(), Scale::from(1.0), Point::from((0.0, 0.0)), &m);
         assert_eq!(g.len(), 1, "one blur for all of them, whatever set_shape_blur said");
         assert_eq!(g[0].2, material::GLASS_BLUR);
         let mix = |i: usize| g[0].1.iter().find(|s| s.index == i).unwrap().blur_mix;
         assert_eq!(mix(0), glass_gl::BlurMix::SMALL, "a capsule, 40 tall");
         assert_eq!(mix(1), glass_gl::BlurMix::LARGE, "the menu, 200 by 300");
+    }
+
+    fn indices(g: &[(Rectangle<i32, Physical>, Vec<glass_gl::Shape>, material::Blur)]) -> Vec<Vec<usize>> {
+        g.iter().map(|(_, s, _)| s.iter().map(|s| s.index).collect()).collect()
+    }
+
+    #[test]
+    fn a_nan_shape_is_dropped_alone_and_its_neighbours_keep_their_glass() {
+        let mut bad = shape(0.0, 0.0, None);
+        bad.w = f64::NAN;
+        let m = material::MaterialState {
+            shapes: vec![bad, shape(0.0, 0.0, None), shape(220.0, 0.0, None)],
+            blur_size: 2.0,
+            blur_passes: 2,
+            ..Default::default()
+        };
+        let g = groups((2560, 1440).into(), Scale::from(1.0), Point::from((0.0, 0.0)), &m);
+        assert_eq!(indices(&g), vec![vec![1, 2]], "the NaN shape gone, the pair still grouped");
+        // A NaN blur size likewise: no reach, but the shapes still draw.
+        let m = material::MaterialState { blur_size: f64::NAN, ..m.clone() };
+        let g = groups((2560, 1440).into(), Scale::from(1.0), Point::from((0.0, 0.0)), &m);
+        assert_eq!(indices(&g).concat().len(), 2);
+    }
+
+    #[test]
+    fn grouping_is_the_connected_components_of_overlapping_reaches() {
+        // A chain: each reach meets the next, the ends never meet.
+        let chain: Vec<_> = (0..5).map(|i| shape(i as f64 * 210.0, 0.0, None)).collect();
+        let m = material::MaterialState { shapes: chain, blur_size: 2.0, blur_passes: 2, ..Default::default() };
+        let g = groups((2560, 1440).into(), Scale::from(1.0), Point::from((0.0, 0.0)), &m);
+        assert_eq!(indices(&g), vec![vec![0, 1, 2, 3, 4]], "one group through the chain");
+        // Far apart in x, and far apart in y at the same x: each alone, in order.
+        let apart = vec![shape(0.0, 0.0, None), shape(0.0, 500.0, None), shape(1000.0, 0.0, None)];
+        let m = material::MaterialState { shapes: apart, blur_size: 2.0, blur_passes: 2, ..Default::default() };
+        let g = groups((2560, 1440).into(), Scale::from(1.0), Point::from((0.0, 0.0)), &m);
+        assert_eq!(indices(&g), vec![vec![0], vec![1], vec![2]]);
+        // A fusion group joins however far apart its shapes are.
+        let mut a = shape(0.0, 0.0, None);
+        let mut b = shape(1000.0, 500.0, None);
+        let fusion = material::Fusion { group: 3, spacing: 4.0, merge: 0.0 };
+        a.fusion = Some(fusion);
+        b.fusion = Some(fusion);
+        let m = material::MaterialState { shapes: vec![a, shape(500.0, 0.0, None), b], blur_size: 2.0, blur_passes: 2, ..Default::default() };
+        let g = groups((2560, 1440).into(), Scale::from(1.0), Point::from((0.0, 0.0)), &m);
+        assert_eq!(indices(&g), vec![vec![1], vec![0, 2]], "by last shape, as before");
     }
 }

@@ -24,10 +24,10 @@ pub mod gen_focus_grab {
     use wayland_server::protocol::*;
     pub mod __interfaces {
         use wayland_server::protocol::__interfaces::*;
-        wayland_scanner::generate_interfaces!("../../protocols/hyprland-focus-grab-v1.xml");
+        wayland_scanner::generate_interfaces!("../protocols/hyprland-focus-grab-v1.xml");
     }
     use self::__interfaces::*;
-    wayland_scanner::generate_server_code!("../../protocols/hyprland-focus-grab-v1.xml");
+    wayland_scanner::generate_server_code!("../protocols/hyprland-focus-grab-v1.xml");
 }
 
 pub mod gen_material {
@@ -35,10 +35,10 @@ pub mod gen_material {
     use wayland_server::protocol::*;
     pub mod __interfaces {
         use wayland_server::protocol::__interfaces::*;
-        wayland_scanner::generate_interfaces!("../../protocols/veltrix-material-v1.xml");
+        wayland_scanner::generate_interfaces!("../protocols/veltrix-material-v1.xml");
     }
     use self::__interfaces::*;
-    wayland_scanner::generate_server_code!("../../protocols/veltrix-material-v1.xml");
+    wayland_scanner::generate_server_code!("../protocols/veltrix-material-v1.xml");
 }
 
 pub mod gen_window_controls {
@@ -46,10 +46,10 @@ pub mod gen_window_controls {
     use wayland_server::protocol::*;
     pub mod __interfaces {
         use wayland_server::protocol::__interfaces::*;
-        wayland_scanner::generate_interfaces!("../../protocols/veltrix-window-controls-v1.xml");
+        wayland_scanner::generate_interfaces!("../protocols/veltrix-window-controls-v1.xml");
     }
     use self::__interfaces::*;
-    wayland_scanner::generate_server_code!("../../protocols/veltrix-window-controls-v1.xml");
+    wayland_scanner::generate_server_code!("../protocols/veltrix-window-controls-v1.xml");
 }
 
 pub mod gen_layers {
@@ -57,10 +57,10 @@ pub mod gen_layers {
     use wayland_server::protocol::*;
     pub mod __interfaces {
         use wayland_server::protocol::__interfaces::*;
-        wayland_scanner::generate_interfaces!("../../protocols/veltrix-layers-v1.xml");
+        wayland_scanner::generate_interfaces!("../protocols/veltrix-layers-v1.xml");
     }
     use self::__interfaces::*;
-    wayland_scanner::generate_server_code!("../../protocols/veltrix-layers-v1.xml");
+    wayland_scanner::generate_server_code!("../protocols/veltrix-layers-v1.xml");
 }
 
 const _: &[u8] = include_bytes!("../../../protocols/veltrix-drag-feedback-v1.xml");
@@ -69,8 +69,8 @@ pub mod gen_drag_feedback {
     use wayland_server::protocol::*;
     pub mod __interfaces {
         use wayland_server::protocol::__interfaces::*;
-        wayland_scanner::generate_interfaces!("../../protocols/veltrix-drag-feedback-v1.xml");
+        wayland_scanner::generate_interfaces!("../protocols/veltrix-drag-feedback-v1.xml");
     }
     use self::__interfaces::*;
-    wayland_scanner::generate_server_code!("../../protocols/veltrix-drag-feedback-v1.xml");
+    wayland_scanner::generate_server_code!("../protocols/veltrix-drag-feedback-v1.xml");
 }

@@ -172,6 +172,65 @@ pub fn draw_upright_into(
 /// The same picture UNCOMPRESSED, as a binary PPM (P6, RGB): what a caller that captures frame
 /// after frame asks for — the glass lab's videos. Measured 2026-10-05 at 1080×1920: the PNG cost
 /// 541 ms a frame, almost all of it compression, and the reader then spent more decompressing it.
+/// Where an external, screenshot-consented IPC caller may write (#16): an absolute
+/// `.png`/`.ppm` path under the user's home, /tmp, /var/tmp or the runtime dir, whose
+/// parent exists, and which is not a symlink or an existing non-regular file. Without
+/// this, `allow-screenshot` was arbitrary-file truncation with PNG bytes. A shell-role
+/// caller is not put through here (ipc/server.rs): where the shell saves is its choice.
+/// Residual, honestly: an existing image-named file under home can still be replaced —
+/// that is what taking a screenshot to a chosen path means.
+pub fn validate_external_path(path: &Path) -> Result<std::path::PathBuf, String> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+    let mut roots: Vec<std::path::PathBuf> = ["/tmp".into(), "/var/tmp".into()].into();
+    roots.extend(home);
+    roots.extend(runtime);
+    validate_under(path, &roots)
+}
+
+fn validate_under(path: &Path, roots: &[std::path::PathBuf]) -> Result<std::path::PathBuf, String> {
+    let refuse = |why: &str| Err(format!("screenshot path {}: {why}", path.display()));
+    if !path.is_absolute() {
+        return refuse("not absolute");
+    }
+    let image = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("ppm"));
+    if !image {
+        return refuse("not a .png or .ppm file");
+    }
+    let Some(parent) = path.parent() else { return refuse("no parent directory") };
+    // Canonicalised, so `..` and symlinked parents cannot walk out of the roots.
+    let parent = parent.canonicalize().map_err(|e| format!("screenshot path {}: {e}", path.display()))?;
+    let under = roots.iter().any(|r| r.canonicalize().is_ok_and(|r| parent.starts_with(&r)));
+    if !under {
+        return refuse("outside home, /tmp and the runtime dir");
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return refuse("a symlink");
+        }
+        if !meta.is_file() {
+            return refuse("exists and is not a regular file");
+        }
+    }
+    Ok(parent.join(path.file_name().ok_or_else(|| format!("screenshot path {}: no file name", path.display()))?))
+}
+
+/// Creates/truncates `path` without following a final symlink: the write side of the
+/// same rule, for every caller, so a planted link cannot redirect a screenshot onto
+/// a file that was never named.
+fn create_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
 pub fn write_ppm(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let mut out = Vec::with_capacity(32 + (w * h * 3) as usize);
@@ -179,11 +238,12 @@ pub fn write_ppm(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String>
     for px in rgba.as_chunks::<4>().0 {
         out.extend_from_slice(&px[..3]);
     }
-    std::fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))
+    let mut file = create_no_follow(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(&out).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = create_no_follow(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
@@ -193,6 +253,30 @@ pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_external_screenshot_path_is_an_image_under_a_safe_root() {
+        let root = std::env::temp_dir().join(format!("hyalo-shot-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let roots = vec![root.clone()];
+        assert!(super::validate_under(&root.join("shot.png"), &roots).is_ok());
+        assert!(super::validate_under(&root.join("shot.PPM"), &roots).is_ok());
+        assert!(super::validate_under(&root.join(".bashrc"), &roots).is_err(), "not an image name");
+        assert!(super::validate_under(std::path::Path::new("shot.png"), &roots).is_err(), "relative");
+        assert!(super::validate_under(std::path::Path::new("/etc/shot.png"), &roots).is_err(), "outside the roots");
+        assert!(super::validate_under(&root.join("nope/shot.png"), &roots).is_err(), "parent must exist");
+        // An existing image may be retaken; a symlink or a directory may not be written.
+        std::fs::write(root.join("old.png"), b"old").unwrap();
+        assert!(super::validate_under(&root.join("old.png"), &roots).is_ok());
+        std::os::unix::fs::symlink(root.join("old.png"), root.join("link.png")).unwrap();
+        assert!(super::validate_under(&root.join("link.png"), &roots).is_err(), "symlink refused");
+        std::fs::create_dir_all(root.join("dir.png")).unwrap();
+        assert!(super::validate_under(&root.join("dir.png"), &roots).is_err(), "directory refused");
+        // And the writer itself will not follow the link.
+        assert!(super::write_png(&root.join("link.png"), 1, 1, &[0, 0, 0, 255]).is_err());
+        assert_eq!(std::fs::read(root.join("old.png")).unwrap(), b"old", "the target untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn ppm_is_header_then_rgb_without_alpha() {
         let path = std::env::temp_dir().join(format!("hyalo-ppm-test-{}.ppm", std::process::id()));

@@ -5,6 +5,10 @@
 [workspace]
 resolver = "3"
 members = ["compositor"]
+# The two path-dependency crates keep their own [workspace] tables (they are also
+# built standalone); without this exclusion cargo refuses the whole workspace
+# ("multiple workspace roots").
+exclude = ["crates/veltrix-access", "crates/veltrix-corner"]
 
 [workspace.package]
 version = "0.1.0"

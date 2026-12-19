@@ -45,7 +45,7 @@ use smithay::{
             RegistrationToken,
             timer::{TimeoutAction, Timer},
         },
-        drm::control::{ModeTypeFlags, connector, crtc},
+        drm::control::{ModeFlags, ModeTypeFlags, connector, crtc},
         input::{self as libinput, DeviceCapability, Libinput},
         rustix::fs::OFlags,
         wayland_protocols::wp::{
@@ -114,6 +114,53 @@ pub struct Surface {
     // Captures can refresh a canvas before vblank; use the queued frame's result/scene.
     display_ready: bool,
     in_flight_scene: Option<Output>,
+    /// Consecutive render/queue/present failures, for the retry backoff. Reset by a frame
+    /// that queues and presents, by DPMS on, a mode change and a session resume.
+    frame_failures: u32,
+    /// A frame retry is already scheduled.
+    frame_retry: Option<RegistrationToken>,
+}
+
+/// How long a failed frame waits before the output tries again, by consecutive failures:
+/// doubling from a frame's length to a 2 s cap. A transient DRM error recovers on the next
+/// try or two instead of freezing the output until unrelated damage; a persistent one
+/// retries twice a second at most, never spinning the event loop.
+fn frame_retry_delay(failures: u32) -> Duration {
+    Duration::from_millis((16u64 << failures.min(7)).min(2000))
+}
+
+/// A frame failed to render, queue or present: schedule the redraw again with backoff
+/// instead of leaving the output frozen on its last frame. The timer queues through the
+/// usual path, so power/session/mirror checks all still apply when it fires.
+fn arm_frame_retry(
+    surface: &mut Surface,
+    handle: &smithay::reexports::calloop::LoopHandle<'static, Hyalo>,
+    node: DrmNode,
+    crtc: crtc::Handle,
+) {
+    surface.frame_failures = surface.frame_failures.saturating_add(1);
+    if surface.frame_retry.is_some() {
+        return;
+    }
+    let delay = frame_retry_delay(surface.frame_failures - 1);
+    let token = handle.insert_source(Timer::from_duration(delay), move |_, _, state| {
+        let output = match &mut state.backend {
+            Backend::Tty(tty) => tty
+                .devices
+                .get_mut(&node)
+                .and_then(|d| d.surfaces.get_mut(&crtc))
+                .map(|s| {
+                    s.frame_retry = None;
+                    s.output.clone()
+                }),
+            _ => None,
+        };
+        if let Some(output) = output {
+            state.queue_redraw(Some(&output));
+        }
+        TimeoutAction::Drop
+    });
+    surface.frame_retry = token.ok();
 }
 
 impl Drop for Surface {
@@ -130,6 +177,8 @@ struct Device {
     /// Connected but switched off in the configuration: kept so that switching them on
     /// needs no replug.
     disabled: HashMap<connector::Handle, (connector::Info, crtc::Handle)>,
+    /// Connector setup failures in a row, for the bounded retry (connector_connected).
+    setup_failures: HashMap<connector::Handle, u32>,
     token: RegistrationToken,
     identities: HashMap<connector::Handle, crate::display::Identity>,
 }
@@ -392,6 +441,7 @@ impl TtyBackend {
         if on {
             s.drm_output.reset_buffers();
             s.redraw = Redraw::Queued;
+            s.frame_failures = 0;
             // Waking may have reset the ramps.
             let _ = self.apply_gamma();
         } else {
@@ -453,11 +503,18 @@ pub fn init(state: &mut Hyalo) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     tty.keyboards.push(device.clone());
                 }
-        } else if let InputEvent::DeviceRemoved { device } = &event
-            && let Backend::Tty(tty) = &mut state.backend {
+        } else if let InputEvent::DeviceRemoved { device } = &event {
+            let was_keyboard = device.has_capability(DeviceCapability::Keyboard);
+            if let Backend::Tty(tty) = &mut state.backend {
                 tty.keyboards.retain(|k| k != device);
                 tty.input_devices.retain(|k| k != device);
             }
+            if was_keyboard {
+                // Its release will never arrive: a held repeat bind would fire forever and
+                // swallowed keys would stay swallowed (input.rs).
+                state.reset_key_tracking();
+            }
+        }
         state.process_input_event(event);
     })?;
 
@@ -466,6 +523,14 @@ pub fn init(state: &mut Hyalo) -> Result<(), Box<dyn std::error::Error>> {
     handle.insert_source(notifier, |event, _, state| match event {
         SessionEvent::PauseSession => {
             tracing::info!("session paused");
+            // Keys released on the other VT never reach us: stop repeat timers and forget
+            // swallowed presses now, or they fire/bite for the whole time away (input.rs).
+            state.reset_key_tracking();
+            // A drag held across the VT switch would settle on return with a release
+            // we never saw: cancel it where the model has the window.
+            state.cancel_grab();
+            state.release_input_grabs();
+            state.arrange_all();
             let Backend::Tty(tty) = &mut state.backend else { return };
             tty.libinput.suspend();
             for d in tty.devices.values_mut() {
@@ -488,11 +553,16 @@ pub fn init(state: &mut Hyalo) -> Result<(), Box<dyn std::error::Error>> {
                 for s in d.surfaces.values_mut() {
                     s.drm_output.reset_buffers();
                     s.redraw = Redraw::Idle;
+                    s.frame_failures = 0;
                 }
             }
             // Another session had the screens: the night light's ramps are ours to put back.
             let _ = tty.apply_gamma();
             crate::display::changed(state);
+            // Outputs may have come/went while away, and the pointer may rest over a
+            // different window than the one it last focused.
+            state.lock_outputs_changed();
+            state.refresh_pointer_focus();
             state.queue_redraw(None);
         }
     })?;
@@ -604,6 +674,18 @@ fn device_added(state: &mut Hyalo, node: DrmNode, path: &Path) -> Result<(), Str
     if is_primary && let Some(rn) = render_node {
         tty.primary_gpu = rn;
     }
+    // The primary GPU went away (or never came up) and this one can render: it becomes
+    // the primary, or every frame and screenshot would keep asking a GPU that is not
+    // there. The dmabuf global still names the old one — clients keep the feedback they
+    // were given; new outputs get the new primary's.
+    let primary_present = tty
+        .devices
+        .values()
+        .any(|d| d.render_node == Some(tty.primary_gpu));
+    if !is_primary && !primary_present && let Some(rn) = render_node {
+        tracing::warn!(%rn, "the primary GPU is gone; this GPU takes over rendering");
+        tty.primary_gpu = rn;
+    }
 
     let allocator = match render_node {
         Some(_) => GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
@@ -644,6 +726,7 @@ fn device_added(state: &mut Hyalo, node: DrmNode, path: &Path) -> Result<(), Str
             render_node,
             surfaces: HashMap::new(),
             disabled: HashMap::new(),
+            setup_failures: HashMap::new(),
             token,
             identities: HashMap::new(),
         },
@@ -681,6 +764,7 @@ pub fn device_changed(state: &mut Hyalo, node: DrmNode) {
         }
     }
     outputs::arrange(state);
+    crate::display::hotplug(state);
 }
 
 pub fn connector_name(c: &connector::Info) -> String {
@@ -722,9 +806,88 @@ fn discover_identity(
     }
 }
 
+/// A wl_output global goes away the way clients survive: disabled now, removed once they
+/// have seen it disabled (connector_disconnected has the measured reason).
+fn retire_global(
+    dh: &smithay::reexports::wayland_server::DisplayHandle,
+    handle: &smithay::reexports::calloop::LoopHandle<'static, Hyalo>,
+    global: GlobalId,
+) {
+    dh.disable_global::<Hyalo>(global.clone());
+    let dh = dh.clone();
+    let _ = handle.insert_source(Timer::from_duration(Duration::from_secs(10)), move |_, _, _| {
+        dh.remove_global::<Hyalo>(global.clone());
+        TimeoutAction::Drop
+    });
+}
+
+/// Connector setup failed part-way. The wl_output global created for it must not leak —
+/// clients would see a phantom output, and a later retry would create a second global with
+/// the same name — and the connector must not stay dead until its mode list changes: a
+/// renderer that was not ready, or planes that could not be read, may well work a second
+/// later. Retries are bounded; after them, a mode-list change or a replug tries again
+/// (connector_changed resets the count).
+fn connector_setup_failed(
+    device: &mut Device,
+    dh: &smithay::reexports::wayland_server::DisplayHandle,
+    handle: &smithay::reexports::calloop::LoopHandle<'static, Hyalo>,
+    node: DrmNode,
+    connector: &connector::Info,
+    crtc: crtc::Handle,
+    global: Option<GlobalId>,
+) {
+    if let Some(global) = global {
+        retire_global(dh, handle, global);
+    }
+    let failures = device.setup_failures.entry(connector.handle()).or_insert(0);
+    *failures += 1;
+    let failures = *failures;
+    if failures > 5 {
+        tracing::error!(
+            name = %connector_name(connector),
+            failures,
+            "output setup keeps failing; not retrying until it changes or is replugged"
+        );
+        return;
+    }
+    let delay = Duration::from_secs(1u64 << (failures - 1).min(4));
+    let handle_connector = connector.handle();
+    tracing::warn!(name = %connector_name(connector), ?delay, failures, "output setup failed; retrying");
+    let _ = handle.insert_source(Timer::from_duration(delay), move |_, _, state| {
+        // Fresh info from the scanner: it may have been unplugged, or set up meanwhile.
+        let fresh = match &state.backend {
+            Backend::Tty(tty) => tty.devices.get(&node).and_then(|d| {
+                let info = d.scanner.connectors().get(&handle_connector)?;
+                (info.state() == connector::State::Connected
+                    && !d.surfaces.values().any(|s| s.connector.handle() == handle_connector))
+                .then(|| info.clone())
+            }),
+            _ => None,
+        };
+        if let Some(info) = fresh {
+            connector_connected(state, node, info, crtc);
+            outputs::arrange(state);
+            crate::display::hotplug(state);
+        }
+        TimeoutAction::Drop
+    });
+}
+
 fn connector_connected(state: &mut Hyalo, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
     let name = connector_name(&connector);
-    let config = state.config.outputs.get(&name).cloned().unwrap_or_default();
+    // What the user actually chose for this connector (Settings, then
+    // hyalo.toml); auto-detection fills the rest, so the first frame is
+    // already at the best mode and scale. A Settings profile, if one
+    // exists, is applied over this when Display1 loads.
+    let choice = state.display_choices.explicit(&name);
+    let shipped = state.display_choices.shipped.get(&name).cloned().unwrap_or_default();
+    let enabled = state
+        .resolved_outputs
+        .get(&name)
+        .map(|c| c.enabled)
+        .or(choice.enabled)
+        .or(shipped.enabled)
+        .unwrap_or(true);
     let primary_gpu = {
         let Backend::Tty(tty) = &state.backend else { return };
         tty.primary_gpu
@@ -734,12 +897,15 @@ fn connector_connected(state: &mut Hyalo, node: DrmNode, connector: connector::I
     // Disabled connectors retain the same identity as enabled ones.
     let identity=discover_identity(device.drm_output_manager.device(),&connector,node);
     device.identities.insert(connector.handle(),identity);
-    if !config.enabled {
+    if !enabled {
         tracing::info!(%name, "connected, switched off in the configuration");
         device.disabled.insert(connector.handle(), (connector, crtc));
         return;
     }
     device.disabled.remove(&connector.handle());
+    if device.surfaces.contains_key(&crtc) {
+        return; // already set up: a duplicate event or a retry that raced a success
+    }
 
     let drm = device.drm_output_manager.device();
     let info = display_info::for_connector(drm, connector.handle());
@@ -747,8 +913,13 @@ fn connector_connected(state: &mut Hyalo, node: DrmNode, connector: connector::I
     let model = info.as_ref().and_then(|i| i.model()).unwrap_or_else(|| "Unknown".into());
     let serial = info.as_ref().and_then(|i| i.serial()).unwrap_or_default();
 
-    let Some(drm_mode) = pick_mode(&connector, config.parsed_mode()) else {
+    let wanted = choice.mode.or_else(|| {
+        // The shipped Virtual-* mode is a deliberate VM cap, not a preference.
+        name.starts_with("Virtual-").then_some(shipped.mode).flatten()
+    });
+    let Some(drm_mode) = pick_mode(&connector, wanted) else {
         tracing::warn!(%name, "no modes");
+        connector_setup_failed(device, &state.display_handle, &state.loop_handle, node, &connector, crtc, None);
         return;
     };
     let wl_mode = WlMode::from(drm_mode);
@@ -772,10 +943,29 @@ fn connector_connected(state: &mut Hyalo, node: DrmNode, connector: connector::I
             .map(|m| WlMode::from(*m))
             .unwrap_or(wl_mode),
     );
+    let (auto_scale, dpi, reason) = crate::display::model::auto_scale(
+        wl_mode.size.w,
+        wl_mode.size.h,
+        pw as i32,
+        ph as i32,
+        crate::display::model::internal(&name),
+    );
+    let scale = choice.scale.unwrap_or(auto_scale);
+    let transform = choice
+        .transform
+        .as_deref()
+        .or(shipped.transform.as_deref())
+        .and_then(|t| {
+            crate::config::OutputConfig {
+                transform: t.into(),
+                ..Default::default()
+            }
+            .parsed_transform()
+        });
     output.change_current_state(
         Some(wl_mode),
-        config.parsed_transform(),
-        Some(smithay::output::Scale::Fractional(config.scale)),
+        transform,
+        Some(smithay::output::Scale::Fractional(scale)),
         None,
     );
     output.user_data().insert_if_missing(|| OutputId { node, crtc });
@@ -785,6 +975,7 @@ fn connector_connected(state: &mut Hyalo, node: DrmNode, connector: connector::I
         Ok(r) => r,
         Err(err) => {
             tracing::warn!(?err, "no renderer for this output");
+            connector_setup_failed(device, &state.display_handle, &state.loop_handle, node, &connector, crtc, Some(global));
             return;
         }
     };
@@ -792,6 +983,7 @@ fn connector_connected(state: &mut Hyalo, node: DrmNode, connector: connector::I
         Ok(p) => p,
         Err(err) => {
             tracing::warn!(?err, "could not read the CRTC's planes");
+            connector_setup_failed(device, &state.display_handle, &state.loop_handle, node, &connector, crtc, Some(global));
             return;
         }
     };
@@ -807,7 +999,8 @@ fn connector_connected(state: &mut Hyalo, node: DrmNode, connector: connector::I
     // they ever come back: opaque surfaces only, no underlays — an opaque pixel looks the same
     // wherever it is blended, a translucent one does not.
     planes.overlay.clear();
-    let drm_output = match device
+    // Scoped so the manager lock is dropped before the failure path borrows the device.
+    let initialized = device
         .drm_output_manager
         .lock()
         .initialize_output::<_, render::OutputElement<render::UdevRenderer<'_>>>(
@@ -818,17 +1011,19 @@ fn connector_connected(state: &mut Hyalo, node: DrmNode, connector: connector::I
             Some(planes),
             &mut renderer,
             &DrmOutputRenderElements::default(),
-        ) {
+        );
+    let drm_output = match initialized {
         Ok(o) => o,
         Err(err) => {
             tracing::warn!(%name, ?err, "could not set the output up");
+            connector_setup_failed(device, &state.display_handle, &state.loop_handle, node, &connector, crtc, Some(global));
             return;
         }
     };
     drop(renderer);
     let dmabuf_feedback = drm_output
         .with_compositor(|c| surface_feedback(primary_gpu, device.render_node, node, &mut tty.gpus, c.surface()));
-    if config.vrr == crate::config::Vrr::On {
+    if choice.vrr.as_deref().or(shipped.vrr.as_deref()) == Some("on") {
         let conn = connector.handle();
         drm_output.with_compositor(|c| {
             use smithay::backend::drm::VrrSupport;
@@ -837,7 +1032,19 @@ fn connector_connected(state: &mut Hyalo, node: DrmNode, connector: connector::I
             }
         });
     }
-    tracing::info!(%name, mode = ?wl_mode, scale = config.scale, "output on");
+    tracing::info!(
+        %name,
+        mode = ?wl_mode,
+        scale,
+        auto_scale,
+        dpi,
+        reason,
+        user_mode = choice.mode.is_some(),
+        user_scale = choice.scale.is_some(),
+        physical_mm = ?(pw, ph),
+        "output on"
+    );
+    device.setup_failures.remove(&connector.handle());
     device.surfaces.insert(
         crtc,
         Surface {
@@ -852,6 +1059,8 @@ fn connector_connected(state: &mut Hyalo, node: DrmNode, connector: connector::I
             in_flight: None,
             display_ready: true,
             in_flight_scene: None,
+            frame_failures: 0,
+            frame_retry: None,
         },
     );
     // A new output starts neutral: the night light reaches it too.
@@ -861,6 +1070,7 @@ fn connector_connected(state: &mut Hyalo, node: DrmNode, connector: connector::I
     // Placed by `outputs::arrange`, which runs after every scan.
     state.space.map_output(&output, (i32::MAX / 4, 0));
     state.queue_redraw(Some(&output));
+    state.lock_outputs_changed();
     crate::ipc::server::outputs_changed(state);
 }
 
@@ -870,7 +1080,7 @@ fn connector_connected(state: &mut Hyalo, node: DrmNode, connector: connector::I
 /// preferred one is applied.
 fn connector_changed(state: &mut Hyalo, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
     let name = connector_name(&connector);
-    let wanted = state.config.outputs.get(&name).and_then(|c| c.parsed_mode());
+    let wanted = state.display_choices.explicit(&name).mode;
     let output = {
         let Backend::Tty(tty) = &mut state.backend else { return };
         let Some(device) = tty.devices.get_mut(&node) else { return };
@@ -880,10 +1090,14 @@ fn connector_changed(state: &mut Hyalo, node: DrmNode, connector: connector::Inf
             *entry = (connector, crtc);
             return;
         }
-        let Some(surface) = device.surfaces.get_mut(&crtc) else {
+        if !device.surfaces.contains_key(&crtc) {
+            // No output there (setup failed, or it was never made): the changed mode list
+            // is a fresh chance, with the retry budget restored.
+            device.setup_failures.remove(&connector.handle());
             connector_connected(state, node, connector, crtc);
             return;
-        };
+        }
+        let surface = device.surfaces.get_mut(&crtc).unwrap();
         let current = surface.output.current_mode();
         let still_offered = current.is_some_and(|m| connector.modes().iter().any(|d| WlMode::from(*d) == m));
         if let Some(preferred) = connector.modes().iter().find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED)) {
@@ -911,9 +1125,13 @@ fn connector_disconnected(state: &mut Hyalo, node: DrmNode, connector: connector
     let Backend::Tty(tty) = &mut state.backend else { return };
     let Some(device) = tty.devices.get_mut(&node) else { return };
     device.disabled.remove(&connector.handle());
+    device.setup_failures.remove(&connector.handle());
     if let Some(mut surface) = device.surfaces.remove(&crtc) {
         tracing::info!(name = %surface.output.name(), "output gone");
         if let Redraw::WaitingForEstimatedVBlank { token, .. } = surface.redraw {
+            state.loop_handle.remove(token);
+        }
+        if let Some(token) = surface.frame_retry.take() {
             state.loop_handle.remove(token);
         }
         // Its layer surfaces are closed, as wlr-layer-shell asks when their output goes: the
@@ -932,16 +1150,10 @@ fn connector_disconnected(state: &mut Hyalo, node: DrmNode, connector: connector
         state.space.refresh();
         surface.output.leave_all();
         if let Some(global) = surface.global.take() {
-            state.display_handle.disable_global::<Hyalo>(global.clone());
-            let dh = state.display_handle.clone();
-            // Removed later, once clients have seen it disabled.
-            state.loop_handle.insert_source(Timer::from_duration(Duration::from_secs(10)), move |_, _, _| {
-                dh.remove_global::<Hyalo>(global.clone());
-                TimeoutAction::Drop
-            })
-            .ok();
+            retire_global(&state.display_handle, &state.loop_handle, global);
         }
     }
+    state.lock_outputs_changed();
     crate::ipc::server::outputs_changed(state);
 }
 
@@ -1016,13 +1228,25 @@ pub fn rescan_disabled(state: &mut Hyalo) {
         tty.devices
             .iter()
             .flat_map(|(n, d)| d.disabled.values().map(move |(c, crtc)| (*n, c.clone(), *crtc)))
-            .filter(|(_, c, _)| state.config.outputs.get(&connector_name(c)).is_none_or(|o| o.enabled))
+            .filter(|(_, c, _)| {
+                let name = connector_name(c);
+                // A Settings profile may enable what a config layer disabled;
+                // the resolved layout in force wins over the layers.
+                state
+                    .resolved_outputs
+                    .get(&name)
+                    .map(|o| o.enabled)
+                    .unwrap_or_else(|| {
+                        state.display_choices.merged(&name).enabled.unwrap_or(true)
+                    })
+            })
             .collect()
     };
     for (node, connector, crtc) in wanted {
         connector_connected(state, node, connector, crtc);
     }
     outputs::arrange(state);
+    crate::display::hotplug(state);
 }
 
 fn device_removed(state: &mut Hyalo, node: DrmNode) {
@@ -1040,12 +1264,28 @@ fn device_removed(state: &mut Hyalo, node: DrmNode) {
             tty.gpus.as_mut().remove_node(&render_node);
         }
         state.loop_handle.remove(device.token);
+        // The primary GPU is gone: elect a remaining renderer now, or the next frame on
+        // another GPU's output asks the dead one for a renderer. With none left, the
+        // stale node stays and frames degrade (guarded in render_surface) until a GPU
+        // is added again, which then takes over (device_added).
+        if tty.primary_gpu == node || Some(tty.primary_gpu) == device.render_node {
+            match tty.devices.values().find_map(|d| d.render_node) {
+                Some(rn) => {
+                    tracing::warn!(%rn, "the primary GPU was removed; this GPU takes over rendering");
+                    tty.primary_gpu = rn;
+                }
+                None => tracing::error!("the primary GPU was removed and no other GPU can render"),
+            }
+        }
     }
     outputs::arrange(state);
+    crate::display::hotplug(state);
+    state.queue_redraw(None);
 }
 
 /// The configured mode if the connector has it (nearest refresh when only the size is
-/// given or the rate is approximate), else the preferred one.
+/// given or the rate is approximate), else auto: native resolution at its highest
+/// advertised refresh, never interlaced over progressive at the same size.
 fn pick_mode(
     connector: &connector::Info,
     wanted: Option<(i32, i32, Option<i32>)>,
@@ -1056,47 +1296,75 @@ fn pick_mode(
             modes.iter().filter(|m| m.size() == (w as u16, h as u16)).copied().collect();
         same_size.sort_by_key(|m| {
             let mhz = WlMode::from(*m).refresh;
+            let interlaced = m.flags().contains(ModeFlags::INTERLACE);
             match refresh {
-                Some(r) => (mhz - r).abs(),
-                None => -mhz,
+                Some(r) => ((mhz - r).abs(), interlaced),
+                None => (-mhz, interlaced),
             }
         });
         if let Some(m) = same_size.first() {
             return Some(*m);
         }
-        tracing::warn!(w, h, ?refresh, "configured mode not offered by the monitor; using its preferred one");
+        tracing::warn!(w, h, ?refresh, "configured mode not offered by the monitor; using auto");
     }
-    modes
+    let tuples: Vec<_> = modes
         .iter()
-        .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-        .or_else(|| modes.first())
-        .copied()
+        .map(|m| {
+            let wl = WlMode::from(*m);
+            (
+                wl.size.w,
+                wl.size.h,
+                wl.refresh,
+                m.mode_type().contains(ModeTypeFlags::PREFERRED),
+                m.flags().contains(ModeFlags::INTERLACE),
+            )
+        })
+        .collect();
+    crate::display::model::best_mode_index(&tuples)
+        .map(|i| modes[i])
+        .or_else(|| modes.first().copied())
 }
 
 /// Applies a new mode to a running output.
 pub fn set_mode(state: &mut Hyalo, output: &Output, wanted: (i32, i32, Option<i32>)) -> Result<(), String> {
-    let Backend::Tty(tty) = &mut state.backend else { return Err("not on hardware".into()) };
-    let id = *output.user_data().get::<OutputId>().ok_or("no such output")?;
-    let primary_gpu = tty.primary_gpu;
-    let device = tty.devices.get_mut(&id.node).ok_or("no such GPU")?;
-    let render_node = device.render_node.unwrap_or(primary_gpu);
-    let surface = device.surfaces.get_mut(&id.crtc).ok_or("no such output")?;
-    let mode = pick_mode(&surface.connector, Some(wanted)).ok_or("no modes")?;
-    let wl_mode = WlMode::from(mode);
-    if wl_mode.size != (wanted.0, wanted.1).into() {
-        return Err(format!("{}x{} is not a mode of this monitor", wanted.0, wanted.1));
+    {
+        let Backend::Tty(tty) = &mut state.backend else { return Err("not on hardware".into()) };
+        let id = *output.user_data().get::<OutputId>().ok_or("no such output")?;
+        let primary_gpu = tty.primary_gpu;
+        let device = tty.devices.get_mut(&id.node).ok_or("no such GPU")?;
+        let render_node = device.render_node.unwrap_or(primary_gpu);
+        let surface = device.surfaces.get_mut(&id.crtc).ok_or("no such output")?;
+        let mode = pick_mode(&surface.connector, Some(wanted)).ok_or("no modes")?;
+        let wl_mode = WlMode::from(mode);
+        if wl_mode.size != (wanted.0, wanted.1).into() {
+            return Err(format!("{}x{} is not a mode of this monitor", wanted.0, wanted.1));
+        }
+        let mut renderer = tty.gpus.single_renderer(&render_node).map_err(|e| e.to_string())?;
+        surface
+            .drm_output
+            .use_mode::<_, render::OutputElement<render::UdevRenderer<'_>>>(
+                mode,
+                &mut renderer,
+                &DrmOutputRenderElements::default(),
+            )
+            .map_err(|e| e.to_string())?;
+        output.change_current_state(Some(wl_mode), None, None, None);
+        output.set_preferred(output.preferred_mode().unwrap_or(wl_mode));
+        // A modeset can drop the flip the redraw state was waiting for, and the buffers
+        // with it: start the frame cycle again rather than waiting for a vblank that may
+        // never come.
+        surface.drm_output.reset_buffers();
+        surface.redraw = Redraw::Queued;
+        surface.frame_failures = 0;
+        surface.in_flight = None;
+        surface.in_flight_scene = None;
     }
-    let mut renderer = tty.gpus.single_renderer(&render_node).map_err(|e| e.to_string())?;
-    surface
-        .drm_output
-        .use_mode::<_, render::OutputElement<render::UdevRenderer<'_>>>(
-            mode,
-            &mut renderer,
-            &DrmOutputRenderElements::default(),
-        )
-        .map_err(|e| e.to_string())?;
-    output.change_current_state(Some(wl_mode), None, None, None);
-    output.set_preferred(output.preferred_mode().unwrap_or(wl_mode));
+    // A modeset resets the gamma ramps: the night light goes back on (night_light.rs),
+    // as it does after DPMS, a VT switch and a new output.
+    if let Backend::Tty(tty) = &mut state.backend {
+        let _ = tty.apply_gamma();
+    }
+    state.queue_redraw(Some(output));
     Ok(())
 }
 
@@ -1211,7 +1479,7 @@ fn render_surface(state: &mut Hyalo, node: DrmNode, crtc: crtc::Handle) {
     let Some(output) = output else { return };
     let drives_scene = crate::mirror::drives_scene(state, &output);
     let display_events=state.loop_handle.clone();
-    let Hyalo { backend, space, seat, cursor_status, dnd_icon, start_time, wm, lock, config, idle, .. } = state;
+    let Hyalo { backend, space, seat, cursor_status, dnd_icon, start_time, wm, lock, config, resolved_outputs, idle, .. } = state;
     let cursor_status = &*cursor_status;
     let Backend::Tty(tty) = backend else { return };
     if !tty.session.is_active() {
@@ -1226,7 +1494,14 @@ fn render_surface(state: &mut Hyalo, node: DrmNode, crtc: crtc::Handle) {
         return;
     }
     let output = surface.output.clone();
-    if vrr_for_fullscreen(surface, config.outputs.get(&output.name()).map(|c| c.vrr), wm.fullscreen_on(&output.name())) {
+    if vrr_for_fullscreen(
+        surface,
+        resolved_outputs
+            .get(&output.name())
+            .or_else(|| config.outputs.get(&output.name()))
+            .map(|c| c.vrr),
+        wm.fullscreen_on(&output.name()),
+    ) {
         display_events.insert_idle(crate::display::changed);
     }
     // Hyalo's own animations are drawn as they are when this frame shows: the next vblank, on
@@ -1253,13 +1528,25 @@ fn render_surface(state: &mut Hyalo, node: DrmNode, crtc: crtc::Handle) {
         .output_geometry(&source)
         .is_some_and(|g| g.to_f64().contains(scene.pointer));
 
-    let mut renderer = if primary_gpu == render_node {
+    let mut renderer = match if primary_gpu == render_node {
         tty.gpus.single_renderer(&render_node)
     } else {
         let format = surface.drm_output.format();
         tty.gpus.renderer(&primary_gpu, &render_node, format)
-    }
-    .expect("a renderer for this output");
+    } {
+        Ok(r) => r,
+        Err(err) => {
+            // The primary GPU was removed, or this output's renderer is gone with it:
+            // degrade and retry with backoff (a GPU coming back re-queues everything)
+            // instead of panicking the session.
+            if surface.frame_failures < 3 {
+                tracing::warn!(?err, output = %output.name(), "no renderer for this output");
+            }
+            surface.redraw = Redraw::Idle;
+            arm_frame_retry(surface, &display_events, node, crtc);
+            return;
+        }
+    };
     // Instrumented (render/stats.rs, #766): the CPU to build and to render, the area repainted.
     let name = output.name();
     let area = output.current_mode().map_or(0, |m| m.size.w.max(0) as u64 * m.size.h.max(0) as u64);
@@ -1305,9 +1592,12 @@ fn render_surface(state: &mut Hyalo, node: DrmNode, crtc: crtc::Handle) {
             (!r.is_empty, r.states, damage)
         }
         Err(err) => {
-            tracing::warn!(?err, "render failed");
+            if surface.frame_failures < 3 {
+                tracing::warn!(?err, output = %name, "render failed; retrying with backoff");
+            }
             render::stats::frame_done(&name, false, build, render_time, None);
             surface.redraw = Redraw::Idle;
+            arm_frame_retry(surface, &display_events, node, crtc);
             return;
         }
     };
@@ -1330,8 +1620,10 @@ fn render_surface(state: &mut Hyalo, node: DrmNode, crtc: crtc::Handle) {
         else {
             return;
         };
+        let mut queued = false;
         match surface.drm_output.queue_frame(presentation) {
             Ok(()) => {
+                queued = true;
                 if drives_scene {
                     crate::protocols::layers::presentation::queued(&source, layer_frame);
                 }
@@ -1344,13 +1636,31 @@ fn render_surface(state: &mut Hyalo, node: DrmNode, crtc: crtc::Handle) {
             }
             Err(err) => {
                 let err: SwapBuffersError = err.into();
-                tracing::warn!(?err, "could not queue the frame");
+                if surface.frame_failures < 3 {
+                    tracing::warn!(?err, "could not queue the frame; retrying with backoff");
+                }
                 surface.redraw = Redraw::Idle;
+                // As with a render/present failure: a transient queue error
+                // must not freeze the output on a stale frame (#24).
+                arm_frame_retry(surface, &display_events, node, crtc);
             }
+        }
+        if queued {
+            // Only now — queued, not merely built — may the vblank confirm
+            // the lock / release sleep for this output (lock.rs).
+            state.lock.note_queued(&output);
         }
     } else {
         // Nothing new: what is on screen is what this frame would have shown — a locked one,
-        // if the session is locked (lock.rs).
+        // if the session is locked (lock.rs). Rendering worked: the failure streak is over.
+        if let Backend::Tty(tty) = &mut state.backend
+            && let Some(surface) = tty.devices.get_mut(&node).and_then(|d| d.surfaces.get_mut(&crtc))
+        {
+            surface.frame_failures = 0;
+        }
+        // Render succeeded with no damage: the screen already shows this
+        // scene, locked if the session is — that is shown, not just queued.
+        state.lock.note_queued(&output);
         state.lock_frame_shown(&output);
         // No flip, but clients still get their frame callbacks — one refresh
         // from now, when the vblank would have come.
@@ -1377,6 +1687,9 @@ fn render_surface(state: &mut Hyalo, node: DrmNode, crtc: crtc::Handle) {
 fn estimated_vblank(state: &mut Hyalo, node: DrmNode, crtc: crtc::Handle) {
     let Backend::Tty(tty) = &mut state.backend else { return };
     let Some(surface) = tty.devices.get_mut(&node).and_then(|d| d.surfaces.get_mut(&crtc)) else { return };
+    if !matches!(surface.redraw, Redraw::WaitingForEstimatedVBlank { .. }) {
+        return; // a mode change or retry took the frame cycle over meanwhile
+    }
     let queued = matches!(surface.redraw, Redraw::WaitingForEstimatedVBlank { queued: true, .. });
     surface.redraw = if queued { Redraw::Queued } else { Redraw::Idle };
     if queued {
@@ -1385,6 +1698,7 @@ fn estimated_vblank(state: &mut Hyalo, node: DrmNode, crtc: crtc::Handle) {
 }
 
 fn on_vblank(state: &mut Hyalo, node: DrmNode, crtc: crtc::Handle, metadata: &mut Option<DrmEventMetadata>) {
+    let handle = state.loop_handle.clone();
     let Backend::Tty(tty) = &mut state.backend else { return };
     let Some(surface) = tty.devices.get_mut(&node).and_then(|d| d.surfaces.get_mut(&crtc)) else { return };
     let output = surface.output.clone();
@@ -1424,22 +1738,39 @@ fn on_vblank(state: &mut Hyalo, node: DrmNode, crtc: crtc::Handle, metadata: &mu
             crate::protocols::layers::presentation::discard(&shown_scene);
         }
     }
+    let mut present_failed = false;
     match submitted {
         Ok(Some(Some(mut feedback))) => {
             feedback.presented(clock, Refresh::fixed(frame_duration), seq as u64, flags);
+            surface.frame_failures = 0;
         }
-        Ok(_) => {}
+        Ok(_) => surface.frame_failures = 0,
         Err(err) => {
             let err: SwapBuffersError = err.into();
             let inactive = matches!(&err, SwapBuffersError::TemporaryFailure(e)
                 if matches!(e.downcast_ref::<DrmError>(), Some(DrmError::DeviceInactive) | Some(DrmError::Access(DrmAccessError { .. }))));
             if !inactive {
-                tracing::warn!(?err, "frame not presented");
+                if surface.frame_failures < 3 {
+                    tracing::warn!(?err, output = %output.name(), "frame not presented; retrying with backoff");
+                }
+                present_failed = true;
             }
         }
     }
-    let redraw_needed = matches!(surface.redraw, Redraw::WaitingForVBlank { redraw_needed: true });
-    surface.redraw = if redraw_needed { Redraw::Queued } else { Redraw::Idle };
+    // Only the state this vblank belongs to is advanced: a mode change may have queued a
+    // fresh frame meanwhile, and clobbering that to Idle would freeze the output again.
+    let redraw_needed = matches!(surface.redraw, Redraw::WaitingForVBlank { redraw_needed: true })
+        || matches!(surface.redraw, Redraw::Queued);
+    if matches!(surface.redraw, Redraw::WaitingForVBlank { .. }) {
+        surface.redraw = if redraw_needed { Redraw::Queued } else { Redraw::Idle };
+    }
+    if present_failed && !redraw_needed {
+        // Nothing else asked for a frame, and this one never reached the screen: try
+        // again with backoff rather than leaving the stale frame up.
+        arm_frame_retry(surface, &handle, node, crtc);
+    } else if present_failed {
+        surface.frame_failures = surface.frame_failures.saturating_add(1);
+    }
     // The frame that just went on screen may be the first locked one there (lock.rs).
     if display_presented
         && display_ready
@@ -1447,8 +1778,26 @@ fn on_vblank(state: &mut Hyalo, node: DrmNode, crtc: crtc::Handle, metadata: &mu
     {
         crate::display::presented(state, &output.name(), built);
     }
-    state.lock_frame_shown(&output);
+    // Only a presented frame confirms the lock: a vblank whose flip failed
+    // (or belonged to the desktop frame before it) must not.
+    if display_presented {
+        state.lock_frame_shown(&output);
+    }
     if redraw_needed {
         render_surface(state, node, crtc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_retry_backoff_doubles_to_a_cap() {
+        assert_eq!(frame_retry_delay(0), Duration::from_millis(16));
+        assert_eq!(frame_retry_delay(1), Duration::from_millis(32));
+        assert_eq!(frame_retry_delay(4), Duration::from_millis(256));
+        assert_eq!(frame_retry_delay(7), Duration::from_millis(2000));
+        assert_eq!(frame_retry_delay(100), Duration::from_millis(2000));
     }
 }

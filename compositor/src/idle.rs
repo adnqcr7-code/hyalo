@@ -112,6 +112,12 @@ pub struct IdleState {
     inhibitors: Vec<WlSurface>,
     /// Apps holding an `org.freedesktop.ScreenSaver` inhibition (logind.rs).
     pub dbus_inhibitors: usize,
+    /// The inhibition state last told to ext-idle-notify clients and acted on. Visibility
+    /// changes nobody notifies us of (a workspace switch showing/hiding the inhibiting
+    /// surface, it dying, the lock engaging) are caught by re-checking against this.
+    inhibition_reported: bool,
+    /// The re-check timer; armed only while an inhibitor exists or inhibition is reported.
+    inhibition_poll: Option<RegistrationToken>,
     /// A real session: suspend may run.
     pub session: bool,
     /// A window inside another session (`--winit`): idle never locks it.
@@ -133,6 +139,8 @@ impl IdleState {
             timer: None,
             inhibitors: Vec::new(),
             dbus_inhibitors: 0,
+            inhibition_reported: false,
+            inhibition_poll: None,
             session: false,
             nested: false,
         }
@@ -278,24 +286,67 @@ impl Hyalo {
         })
     }
 
-    /// The idle state changed in a way the ext-idle-notify clients must hear.
+    /// The idle state changed in a way the ext-idle-notify clients must hear. Called on
+    /// every inhibit/uninhibit and ScreenSaver change, and by the poll below for the
+    /// changes nobody calls us about. Only a real transition acts: an uninhibit of a
+    /// surface that was never shown must not restart the idle stretch, and the poll
+    /// re-checking an unchanged state must not either.
     pub fn idle_inhibition_changed(&mut self) {
         let inhibited = self.idle_inhibited();
-        if inhibited {
-            self.clear_idle_dim();
-            if self.idle.fired.usage {
-                self.usage_idle_changed(false);
+        crate::ipc::server::broadcast(self, &crate::ipc::Event::IdleInhibitorsChanged);
+        if inhibited != self.idle.inhibition_reported {
+            self.idle.inhibition_reported = inhibited;
+            self.idle.notifier.set_is_inhibited(inhibited);
+            if inhibited {
+                self.clear_idle_dim();
+                if self.idle.fired.usage {
+                    self.usage_idle_changed(false);
+                }
+            } else {
+                // The time spent inhibited was not idle time: the stretch starts now.
+                self.idle.last_activity = Instant::now();
+                self.idle.sleep.reset(self.idle.last_activity);
+                self.idle.fired.restart_inhibited_stretch();
+                self.idle_rearm();
             }
         }
-        crate::ipc::server::broadcast(self, &crate::ipc::Event::IdleInhibitorsChanged);
-        self.idle.notifier.set_is_inhibited(inhibited);
-        if !inhibited {
-            // The time spent inhibited was not idle time: the stretch starts now.
-            self.idle.last_activity = Instant::now();
-            self.idle.sleep.reset(self.idle.last_activity);
-            self.idle.fired.restart_inhibited_stretch();
-            self.idle_rearm();
+        self.arm_inhibition_poll();
+    }
+
+    /// Inhibition depends on things with no hook into idle.rs: whether the inhibiting
+    /// surface is SHOWN (workspace switch, minimize), whether it still exists, and whether
+    /// the session is locked (while locked nothing counts). Without a re-check, ext-idle-
+    /// notify clients were told the state from when the inhibitor was created, forever —
+    /// idle firing over a playing video, or never firing after its window hid or died.
+    /// While any inhibitor exists (or inhibition is reported), look again once a second;
+    /// the check is a walk of the shown windows, and no timer runs without an inhibitor.
+    fn arm_inhibition_poll(&mut self) {
+        let needed = !self.idle.inhibitors.is_empty()
+            || self.idle.dbus_inhibitors > 0
+            || self.idle.inhibition_reported;
+        if !needed {
+            if let Some(token) = self.idle.inhibition_poll.take() {
+                self.loop_handle.remove(token);
+            }
+            return;
         }
+        if self.idle.inhibition_poll.is_some() {
+            return;
+        }
+        let token = self
+            .loop_handle
+            .insert_source(Timer::from_duration(Duration::from_secs(1)), |_, _, state| {
+                state.idle.inhibition_poll = None;
+                // Prune the dead here too: `idle_inhibited` retains only the living, and
+                // once none are left (and none reported) the poll stops re-arming itself.
+                if state.idle_inhibited() != state.idle.inhibition_reported {
+                    state.idle_inhibition_changed();
+                } else {
+                    state.arm_inhibition_poll();
+                }
+                TimeoutAction::Drop
+            });
+        self.idle.inhibition_poll = token.ok();
     }
 
     /// Arms the timer for the next step that has not fired (the config changed, a stretch began).

@@ -180,12 +180,18 @@ fn render(state: &mut Hyalo) {
                     crate::protocols::layers::presentation::queued(&output, frame);
                     crate::protocols::layers::presentation::presented(&output);
                     crate::display::presented(state, &output.name(), when);
+                    state.lock.note_queued(&output);
+                    state.lock_frame_shown(&output);
+                }
+                // Submitted with no damage: the window already shows this
+                // scene, locked if the session is.
+                Ok(()) => {
+                    state.lock.note_queued(&output);
+                    state.lock_frame_shown(&output);
                 }
                 Err(err) => tracing::warn!(?err, "winit: submit failed"),
-                _ => {}
             }
             render::stats::frame_done(&name, rendered, build, render_time, damage.as_deref().or(rendered.then_some(&[])));
-            state.lock_frame_shown(&output);
             super::post_repaint(state, &output, &states, None);
         }
         Err(err) => {

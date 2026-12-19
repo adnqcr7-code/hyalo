@@ -17,6 +17,12 @@
 # Results: ~/.local/state/veltrix/hyalo/bench-<compositor>-<time>.txt
 set -u
 secs=${1:-30}
+case $secs in
+    ''|*[!0-9]*|0)
+        echo "Usage: $0 [seconds per phase, a positive whole number, default 30]" >&2
+        exit 2 ;;
+esac
+[ "$secs" -le 3600 ] || { echo "seconds per phase must be at most 3600." >&2; exit 2; }
 state=${XDG_STATE_HOME:-$HOME/.local/state}/veltrix/hyalo
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/veltrix-bench
 mkdir -p "$state" "$cache"
@@ -37,18 +43,29 @@ if [ ! -f "$gif" ]; then
         args="$args ( -size 1344x784 pattern:checkerboard -scale 200% -crop 1280x720+$i+$i +repage )"
     done
     # shellcheck disable=SC2086
-    magick -delay 1 $args -loop 0 "$gif"
+    magick -delay 1 $args -loop 0 "$gif" || { echo "Could not make the animated wallpaper." >&2; exit 1; }
 fi
 
 orig_wp=$(awww query 2>/dev/null | sed -n 's/.*image: //p' | head -1)
+# Without the current wallpaper there is nothing to restore to: the animated
+# checkerboard would be left on the desktop. Refuse before touching anything.
+[ -n "$orig_wp" ] || { echo "awww does not report a current wallpaper; nothing to restore to, not measuring." >&2; exit 1; }
 cc_open=0
+restored=0
 restore() {
+    [ "$restored" = 1 ] && return
+    restored=1
     [ "$cc_open" = 1 ] && veltrix-ipc toggleCC >/dev/null 2>&1
-    [ -n "$orig_wp" ] && awww img "$orig_wp" --transition-type none >/dev/null 2>&1
+    awww img "$orig_wp" --transition-type none >/dev/null 2>&1
     [ "$comp" = hyprland ] && hyprctl eval -- "hl.config({ decoration = { blur = { enabled = true } } })" >/dev/null 2>&1
     echo "Restored: wallpaper and Control Center$( [ "$comp" = hyprland ] && echo ", Hyprland's blur back on")."
 }
-trap restore EXIT INT TERM
+# INT/TERM must END the run, not just restore and carry on measuring (which also
+# toggled the Control Center a second time from the EXIT trap). Exiting runs the
+# EXIT trap, so restore still happens exactly once.
+trap restore EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Mean GPU busy and compositor CPU over $secs seconds.
 measure() {
@@ -59,6 +76,7 @@ measure() {
     while [ "$(date +%s)" -lt "$end" ]; do
         sum=$((sum + $(cat "$busy"))); n=$((n + 1)); sleep 0.1
     done
+    [ -d "/proc/$pid" ] || { echo "$proc (pid $pid) died during the measurement." >&2; exit 1; }
     cpu1=$(awk '{print $14 + $15}' "/proc/$pid/stat")
     t1=$(date +%s.%N)
     awk -v s="$sum" -v n="$n" -v c0="$cpu0" -v c1="$cpu1" -v t0="$t0" -v t1="$t1" -v tck="$tck" \
@@ -80,11 +98,12 @@ fi)
 echo "Measuring $comp in 5 s — leave the mouse and keyboard alone for about $((secs * 2 + 10)) s."
 sleep 5
 echo "still…"
-still=$(measure)
-awww img "$gif" --transition-type none >/dev/null 2>&1
+still=$(measure) && [ -n "$still" ] || exit 1
+awww img "$gif" --transition-type none >/dev/null 2>&1 \
+    || { echo "Could not set the animated wallpaper; the animated phase would measure the still scene." >&2; exit 1; }
 sleep 3
 echo "animated…"
-animated=$(measure)
+animated=$(measure) && [ -n "$animated" ] || exit 1
 
 out="$state/bench-$comp-$(date +%Y%m%d-%H%M%S).txt"
 {

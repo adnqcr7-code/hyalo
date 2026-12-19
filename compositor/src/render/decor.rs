@@ -98,9 +98,10 @@ pub struct DecorElement {
     look: Look,
 }
 
-/// The element's id and what it last drew, kept on the window's surface.
+/// The ids and commits for what it has drawn, kept on the window's surface
+/// (render/memo.rs): one per variant, so two outputs don't flip-flop it.
 #[derive(Default)]
-struct DecorMemo(RefCell<Option<(Id, CommitCounter, String)>>);
+struct DecorMemo(RefCell<super::memo::Memo<Look>>);
 
 impl DecorElement {
     /// The decoration of the window whose box is `frame` (output px, its title bar included):
@@ -153,16 +154,12 @@ impl DecorElement {
             (frame.size.w + 2.0 * reach, frame.size.h + 2.0 * reach).into(),
         )
         .to_i32_up::<i32>();
-        let key = format!("{look:?}");
+        // The key is the drawing without its place: moving the window is a
+        // geometry change, and the same decor on two outputs is one variant
+        // at one scale, two stable ones at two (render/memo.rs).
+        let key = Look { rect: [0.0, 0.0, look.rect[2], look.rect[3]], ..look };
         let (id, commit) = with_states(surface, |states| {
-            let memo = states.data_map.get_or_insert(DecorMemo::default);
-            let mut memo = memo.0.borrow_mut();
-            let entry = memo.get_or_insert_with(|| (Id::new(), CommitCounter::default(), key.clone()));
-            if entry.2 != key {
-                entry.1.increment();
-                entry.2 = key;
-            }
-            (entry.0.clone(), entry.1)
+            states.data_map.get_or_insert(DecorMemo::default).0.borrow_mut().id_commit(key)
         });
         Some(Self { id, commit, geometry, look })
     }
@@ -187,7 +184,9 @@ impl DecorElement {
         frame.with_context(|gl| unsafe {
             // Safety: the EGL context outlives this frame, and its user data with it.
             let progs = glass_gl::programs(gl, &*user_data);
-            let p = &progs.decor;
+            // No program, no line or shadow: the window itself still draws.
+            let Some(p) = &progs.decor else { return };
+            let p = p.clone();
             let fb = glass_gl::fb_size(gl);
             gl.Enable(ffi::BLEND);
             gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA);

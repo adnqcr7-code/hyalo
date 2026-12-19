@@ -105,6 +105,15 @@ impl XdgActivationHandler for Hyalo {
     }
 
     fn request_activation(&mut self, token: XdgActivationToken, token_data: XdgActivationTokenData, surface: WlSurface) {
+        // While locked, nothing rearranges the desktop behind the lock screen: the keyboard
+        // was already refused there, but focus_window also switches workspaces, so the user
+        // unlocked into a desktop some background request had rearranged. The token is left
+        // unconsumed — if it is still in time after unlocking, a repeated request is the
+        // user's own doing then; a stale one is refused by the usual timeout.
+        if self.lock.is_locked() {
+            tracing::debug!("activation refused: the session is locked");
+            return;
+        }
         let Some((id, mapped, x11)) = self.wm.by_surface(&surface).map(|m| (m.id, m.mapped, m.window.x11_surface().is_some())) else { return };
         use smithay::reexports::wayland_server::Resource;
         let Ok(client) = self.display_handle.get_client(surface.id()) else { return };

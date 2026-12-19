@@ -326,7 +326,14 @@ disable_while_typing = true
 [outputs.Virtual-1]
 mode = "1920x1080@60"
 
-# Outputs, by connector name (`veltrix-hyalo msg outputs` lists them):
+# Outputs, by connector name (`veltrix-hyalo msg outputs` lists them, with what
+# auto-detection chose and where each setting in force came from). You do not
+# need an entry here: on boot and hotplug Hyalo reads each display's size and
+# modes and picks the native resolution at its best refresh rate and a scale
+# from its real DPI. An entry sets only the fields it names — set `mode` alone
+# and the scale stays auto (fitted to that mode); set `scale` alone and the
+# mode stays auto. What you change in Settings always wins over this file and
+# over auto, per field, and auto never writes your settings back.
 #
 # [outputs.DP-1]
 # mode = "2560x1440@144"

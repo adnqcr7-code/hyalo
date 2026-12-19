@@ -597,6 +597,31 @@ struct MaterialResource(std::sync::Mutex<Option<VeltrixMaterialV1>>);
 /// starts again (a shell does not declare thousands; a misbehaving client cannot grow it).
 const MAX_INK_GROUPS: usize = 256;
 
+/// Caps on what one surface's material may declare (#18), like layers' 64: the shell's
+/// bar/dock/panels declare dozens of shapes on a surface, never hundreds, and
+/// `veil_units` is O(shapes x veil regions) per frame — 512x64 is the worst case a
+/// client can now buy, not 50k x 50k. Past a cap, further declarations are ignored
+/// (the material keeps what it has) rather than killing the client.
+const MAX_SHAPES: usize = 512;
+const MAX_VEIL_REGIONS: usize = 64;
+const MAX_INK_BOXES: usize = 256;
+const MAX_STATE_REGIONS: usize = 256;
+const MAX_COVERAGE: usize = 512;
+
+/// A shape's geometry must be finite and non-empty: one NaN-sized shape used to
+/// poison its fusion group's bounds and silently vanish the whole group's glass.
+fn shape_ok(x: f64, y: f64, w: f64, h: f64, radius: f64, exponent: f64) -> bool {
+    [x, y, w, h, radius, exponent].iter().all(|v| v.is_finite()) && w > 0.0 && h > 0.0
+}
+
+impl MaterialState {
+    fn add_shape(&mut self, shape: Shape) {
+        if self.shapes.len() < MAX_SHAPES {
+            self.shapes.push(shape);
+        }
+    }
+}
+
 /// The ink rule with its hysteresis: a group whose darkest point under its content is `darkest`
 /// turns dark only above `dark_above`, and light again only below `light_below`. None: no change.
 pub(crate) fn next_ink(dark: bool, darkest: f64, ink: &Ink) -> Option<bool> {
@@ -755,7 +780,10 @@ const MAX_DRAWN_RECTS: usize = 64;
 /// A wl_region as rectangles that do not overlap, in its own order of adds and subtracts.
 fn flatten(region: &RegionAttributes) -> Vec<Rectangle<i32, Logical>> {
     let mut out: Vec<Rectangle<i32, Logical>> = Vec::new();
-    for (kind, r) in &region.rects {
+    // Bounded work (#18): only the first rects are read, and the intermediate list
+    // collapses to its bounding box before subtract-splitting can explode it — the
+    // final cap below used to run only after the quadratic part.
+    for (kind, r) in region.rects.iter().take(256) {
         match kind {
             RectangleKind::Add => {
                 let new = r.subtract_rects(out.iter().copied());
@@ -764,6 +792,10 @@ fn flatten(region: &RegionAttributes) -> Vec<Rectangle<i32, Logical>> {
             RectangleKind::Subtract => out = Rectangle::subtract_rects_many(out, [*r]),
         }
         out.retain(|r| !r.is_empty());
+        if out.len() > 512 {
+            let bbox = out.iter().copied().reduce(|a, b| a.merge(b)).unwrap_or_default();
+            out = vec![bbox];
+        }
     }
     if out.len() > MAX_DRAWN_RECTS {
         let bbox = out.iter().copied().reduce(|a, b| a.merge(b)).unwrap_or_default();
@@ -948,14 +980,16 @@ impl Dispatch2<VeltrixMaterialV1, Hyalo> for MaterialData {
                 });
             }
             Request::AddShape { x, y, width, height, corner_radius, exponent } => {
-                self.pending(|m| {
-                    m.shapes.push(Shape {
+                if shape_ok(x, y, width, height, corner_radius, exponent) {
+                    self.pending(|m| {
+                    m.add_shape(Shape {
                         x, y, w: width, h: height, radius: corner_radius, exponent, opacity: 1.0, clip: None,
                         pointer: None, fusion: m.fusing,
                         tone: m.toning, ink_tone: m.ink_toning, blur: m.blurring, shadow: m.shadowing, grade: m.grading,
                         response: m.responding, answer: None,
                     })
-                });
+                    });
+                }
             }
             Request::AddShapeClipped {
                 x, y, width, height, corner_radius, exponent, opacity,
@@ -967,9 +1001,9 @@ impl Dispatch2<VeltrixMaterialV1, Hyalo> for MaterialData {
                 let shows = clip.is_none_or(|c| {
                     c[0] < x + width && x < c[0] + c[2] && c[1] < y + height && y < c[1] + c[3]
                 });
-                if opacity > 0.0 && shows {
+                if opacity > 0.0 && shows && shape_ok(x, y, width, height, corner_radius, exponent) {
                     self.pending(|m| {
-                        m.shapes.push(Shape {
+                        m.add_shape(Shape {
                             x, y, w: width, h: height, radius: corner_radius, exponent, opacity, clip, pointer: None,
                             fusion: m.fusing, tone: m.toning, ink_tone: m.ink_toning, blur: m.blurring, shadow: m.shadowing, grade: m.grading,
                         response: m.responding, answer: None,
@@ -991,10 +1025,10 @@ impl Dispatch2<VeltrixMaterialV1, Hyalo> for MaterialData {
                     tip_radius: tip_radius.max(0.0),
                     base_radius: base_radius.max(0.0),
                 });
-                if opacity > 0.0 {
+                if opacity > 0.0 && shape_ok(x, y, width, height, corner_radius, exponent) {
                     self.pending(|m| {
                         // A pointer's join is its own union: it fuses with nothing else.
-                        m.shapes.push(Shape {
+                        m.add_shape(Shape {
                             x, y, w: width, h: height, radius: corner_radius, exponent, opacity, clip, pointer,
                             fusion: if pointer.is_some() { None } else { m.fusing },
                             tone: m.toning, ink_tone: m.ink_toning, blur: m.blurring, shadow: m.shadowing, grade: m.grading,
@@ -1080,8 +1114,12 @@ impl Dispatch2<VeltrixMaterialV1, Hyalo> for MaterialData {
                 self.pending(|m| m.glass = None);
             }
             Request::AddInkBox { id, x, y, width, height } => {
-                if width > 0.0 && height > 0.0 {
-                    self.pending(|m| m.ink_boxes.push(InkBox { id, x, y, w: width, h: height }));
+                if [x, y, width, height].iter().all(|v| v.is_finite()) && width > 0.0 && height > 0.0 {
+                    self.pending(|m| {
+                        if m.ink_boxes.len() < MAX_INK_BOXES {
+                            m.ink_boxes.push(InkBox { id, x, y, w: width, h: height });
+                        }
+                    });
                 }
             }
             // The tint is inert since set_ink_tone.
@@ -1094,10 +1132,14 @@ impl Dispatch2<VeltrixMaterialV1, Hyalo> for MaterialData {
             // Inert: the shadow under the glass is gone (set_tone replaced the tint it made up for).
             Request::SetScrim { .. } | Request::AddScrimRegion { .. } => {}
             Request::AddVeilRegion { x, y, width, height, falloff, strength, exponent } => {
-                if width > 0.0 && height > 0.0 {
+                if [x, y, width, height, falloff, strength, exponent].iter().all(|v| v.is_finite())
+                    && width > 0.0 && height > 0.0
+                {
                     let veil = Veil { strength: strength.clamp(0.0, 1.0), exponent: exponent.max(0.1) };
                     self.pending(|m| {
-                        m.veil_regions.push(VeilRegion { x, y, w: width, h: height, falloff: falloff.max(0.0), veil })
+                        if m.veil_regions.len() < MAX_VEIL_REGIONS {
+                            m.veil_regions.push(VeilRegion { x, y, w: width, h: height, falloff: falloff.max(0.0), veil });
+                        }
                     });
                 }
             }
@@ -1127,7 +1169,9 @@ impl Dispatch2<VeltrixMaterialV1, Hyalo> for MaterialData {
                     self.pending(|m| {
                         // One wash per id: a second declaration of it replaces the first.
                         m.state_regions.retain(|s| s.id != id);
-                        m.state_regions.push(region);
+                        if m.state_regions.len() < MAX_STATE_REGIONS {
+                            m.state_regions.push(region);
+                        }
                     });
                 }
             }
@@ -1147,7 +1191,7 @@ impl Dispatch2<VeltrixMaterialV1, Hyalo> for MaterialData {
                 let coverage = Coverage { x, y, w: width, h: height, over };
                 let overlaps = |o: &Coverage| x < o.x + o.w && o.x < x + width && y < o.y + o.h && o.y < y + height;
                 let added = self.pending(|m| {
-                    if m.coverage.iter().any(overlaps) {
+                    if m.coverage.len() >= MAX_COVERAGE || m.coverage.iter().any(overlaps) {
                         return false;
                     }
                     m.coverage.push(coverage);
@@ -1192,6 +1236,22 @@ mod tests {
         let before = d.changes.current_commit();
         d.changed(Some(&[r(0, 0, 10, 10)]), Some(&[r(0, 0, 10, 10)]));
         assert_eq!(d.changes.current_commit(), before);
+    }
+
+    #[test]
+    fn a_nan_or_empty_shape_is_refused_at_add_time() {
+        assert!(shape_ok(0.0, 0.0, 100.0, 40.0, 12.0, 2.0));
+        assert!(!shape_ok(0.0, 0.0, f64::NAN, 40.0, 12.0, 2.0), "NaN width poisoned its group");
+        assert!(!shape_ok(f64::INFINITY, 0.0, 100.0, 40.0, 12.0, 2.0));
+        assert!(!shape_ok(0.0, 0.0, 0.0, 40.0, 12.0, 2.0));
+        assert!(!shape_ok(0.0, 0.0, 100.0, -1.0, 12.0, 2.0));
+        // The caps keep veil_units' worst case bounded (#18), and add_shape enforces its.
+        const { assert!(MAX_SHAPES * MAX_VEIL_REGIONS <= 512 * 64) };
+        let mut m = MaterialState::default();
+        for _ in 0..MAX_SHAPES + 10 {
+            m.add_shape(shape(0.0, 0.0));
+        }
+        assert_eq!(m.shapes.len(), MAX_SHAPES);
     }
 
     #[test]

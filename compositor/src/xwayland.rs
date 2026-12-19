@@ -22,7 +22,15 @@
 //!   client where it says, drawn over the windows and the shell's bar, never focused
 //!   (`Wm::x11_overrides`, render/mod.rs, state.rs `surface_under`).
 
-use std::os::unix::io::OwnedFd;
+use std::{
+    os::unix::io::OwnedFd,
+    time::{Duration, Instant},
+};
+
+use smithay::reexports::calloop::{
+    RegistrationToken,
+    timer::{TimeoutAction, Timer},
+};
 
 use smithay::{
     desktop::Window,
@@ -58,46 +66,104 @@ use crate::{
 /// Xwayland, once started.
 #[derive(Default)]
 pub struct XState {
+    /// The window manager. Kept (dead) after a disconnect until its replacement starts:
+    /// Smithay calls `xwm_state()` at the head of handling EVERY X11 event, including any
+    /// already queued when the disconnect is delivered, and that must not panic on `None`.
+    /// Whether it is alive is `client.is_some()`; the operations that would use a dead one
+    /// check that first.
     pub wm: Option<X11Wm>,
-    /// `:N`, set in `DISPLAY` for everything Hyalo starts.
+    /// `:N`, set in `DISPLAY` for everything Hyalo starts. `None` while Xwayland is down:
+    /// nothing may be told a display that is not there.
     pub display: Option<u32>,
     /// The client scale Xwayland was last given (`update_x11_scale`).
     pub scale: f64,
     /// Xwayland's own Wayland connection.
     pub client: Option<smithay::reexports::wayland_server::Client>,
+    /// The XWayland event source; removed before a restart, which drops the old instance
+    /// (releasing its display lock so the same `:N` can be taken again, and killing the
+    /// process if it somehow still lives).
+    source: Option<RegistrationToken>,
+    /// A restart is already scheduled.
+    restart: Option<RegistrationToken>,
+    /// Consecutive deaths without a healthy run, for the restart backoff and its cap.
+    failures: u32,
+    /// When the current instance became ready, to tell a healthy run from a crash loop.
+    /// Set when the WM started (Ready), cleared when it goes: `ready` for IPC.
+    pub ready_at: Option<Instant>,
+    /// The display number to ask for again, so `DISPLAY` in the session environment
+    /// (exported by `uwsm finalize` at login) becomes true again after a restart.
+    want_display: Option<u32>,
 }
+
+/// How long a restarted Xwayland waits, by consecutive failures: doubling from 1 s to a
+/// 30 s cap. Instant failure (no binary, broken GPU) must not spin the compositor.
+fn restart_delay(failures: u32) -> Duration {
+    Duration::from_secs((1u64 << failures.min(5)).min(30))
+}
+
+/// After this many consecutive failures without a healthy run, Xwayland stays down until
+/// Hyalo restarts: something is broken in a way retrying will not fix, and a process
+/// respawning every 30 s forever helps nobody.
+const RESTART_LIMIT: u32 = 8;
+
+/// A run at least this long was healthy: its death starts the backoff from the bottom.
+const HEALTHY_RUN: Duration = Duration::from_secs(60);
 
 /// Starts Xwayland and, once it is up, the window manager. `DISPLAY` is known (and set for every
 /// child, the autostart's `uwsm finalize` included) as soon as the sockets are bound, before
-/// Xwayland has started: an X client started meanwhile waits on the socket.
+/// Xwayland has started: an X client started meanwhile waits on the socket. Death is not
+/// permanent: `xwayland_gone` clears the state and schedules a restart with backoff.
 pub fn start(state: &mut Hyalo) {
     if !state.config.xwayland.enabled {
         tracing::info!("Xwayland is off (xwayland.enabled = false)");
         return;
     }
+    // The old instance goes first: its display lock would refuse the same `:N`, and if it
+    // still lives (the window manager failed to start on it) dropping it kills it.
+    if let Some(token) = state.x11.source.take() {
+        state.loop_handle.remove(token);
+    }
     let spawned = XWayland::spawn(
         &state.display_handle,
-        None,
+        state.x11.want_display,
         std::iter::empty::<(String, String)>(),
         std::iter::empty::<String>(),
         true,
         std::process::Stdio::null(),
         std::process::Stdio::null(),
         |_| (),
-    );
+    )
+    .or_else(|err| {
+        // The old number is taken (another X server claimed it meanwhile): any free one
+        // beats none, at the price of `DISPLAY` changing under the session.
+        if state.x11.want_display.is_none() {
+            return Err(err);
+        }
+        tracing::warn!(%err, "Xwayland's old display is taken; taking a free one");
+        XWayland::spawn(
+            &state.display_handle,
+            None,
+            std::iter::empty::<(String, String)>(),
+            std::iter::empty::<String>(),
+            true,
+            std::process::Stdio::null(),
+            std::process::Stdio::null(),
+            |_| (),
+        )
+    });
     let (xwayland, client) = match spawned {
         Ok(x) => x,
         Err(err) => {
             tracing::error!(%err, "Xwayland did not start: X11 apps will not run");
+            xwayland_gone(state, "Xwayland did not start");
             return;
         }
     };
     let display = xwayland.display_number();
     state.x11.display = Some(display);
+    state.x11.want_display = Some(display);
     state.x11.client = Some(client.clone());
-    unsafe {
-        std::env::set_var("DISPLAY", format!(":{display}"));
-    }
+    set_display_env(Some(display));
     let inserted = state.loop_handle.insert_source(xwayland, move |event, _, state| match event {
         XWaylandEvent::Ready { x11_socket, display_number } => {
             state.x11.scale = 0.0;
@@ -108,18 +174,108 @@ pub fn start(state: &mut Hyalo) {
                 Ok(wm) => {
                     state.x11.wm = Some(wm);
                     state.x11.scale = scale;
+                    state.x11.ready_at = Some(Instant::now());
                     state.update_x11_resources();
                     state.set_x11_cursor();
                     tracing::info!(display = display_number, scale, "Xwayland ready");
                 }
-                Err(err) => tracing::error!(%err, "the X11 window manager did not start"),
+                Err(err) => {
+                    tracing::error!(%err, "the X11 window manager did not start");
+                    xwayland_gone(state, "the X11 window manager did not start");
+                }
             }
         }
-        XWaylandEvent::Error => tracing::error!("Xwayland exited while starting"),
+        XWaylandEvent::Error => {
+            tracing::error!("Xwayland exited while starting");
+            xwayland_gone(state, "Xwayland exited while starting");
+        }
     });
-    if let Err(err) = inserted {
-        tracing::error!(%err, "Xwayland's event source");
+    match inserted {
+        Ok(token) => state.x11.source = Some(token),
+        Err(err) => {
+            tracing::error!(%err, "Xwayland's event source");
+            xwayland_gone(state, "Xwayland's event source could not be registered");
+        }
     }
+}
+
+/// `DISPLAY` for everything Hyalo starts, or its removal while Xwayland is down.
+///
+/// This cannot move earlier than it is: the number exists only once Smithay has bound the
+/// sockets inside `spawn`, and on a restart other threads (logind, a11y, the display bus)
+/// already exist, so the edition-2024 warning stands — a concurrent `getenv` in a C
+/// library would race this. What can be done is done: mutate only when the value actually
+/// changes (a same-number restart, the common case, touches nothing), and only on the
+/// event-loop thread. Removing the race for good needs children to be spawned with an
+/// explicit environment instead of inheriting this one (main.rs `spawn`), which is outside
+/// this file.
+fn set_display_env(display: Option<u32>) {
+    let want = display.map(|d| format!(":{d}"));
+    if std::env::var("DISPLAY").ok() == want {
+        return;
+    }
+    // Safety: see above — value-change only, event-loop thread; the residual race is
+    // documented rather than claimed away.
+    unsafe {
+        match want {
+            Some(v) => std::env::set_var("DISPLAY", v),
+            None => std::env::remove_var("DISPLAY"),
+        }
+    }
+}
+
+/// Xwayland died (or never started): its windows are gone, `DISPLAY` and the state stop
+/// pointing at it, and a restart is scheduled with backoff — capped, so a binary that
+/// fails instantly does not respawn forever. Idempotent: the several death signals
+/// (startup error, WM disconnect) may race, and only the first acts.
+fn xwayland_gone(state: &mut Hyalo, why: &str) {
+    if state.x11.client.is_none() && state.x11.display.is_none() && state.x11.restart.is_some() {
+        return; // already handled; a restart is on its way
+    }
+    let healthy = state.x11.ready_at.take().is_some_and(|t| t.elapsed() >= HEALTHY_RUN);
+    if healthy {
+        state.x11.failures = 0;
+    }
+    state.x11.failures += 1;
+    state.x11.client = None;
+    state.x11.display = None;
+    state.x11.scale = 0.0;
+    set_display_env(None);
+    state.wm.x11_overrides.clear();
+    let gone: Vec<Window> = state
+        .wm
+        .windows
+        .iter()
+        .filter(|m| m.window.x11_surface().is_some())
+        .map(|m| m.window.clone())
+        .collect();
+    for w in gone {
+        state.window_destroyed(&w);
+    }
+    if !state.config.xwayland.enabled {
+        return;
+    }
+    if state.x11.failures > RESTART_LIMIT {
+        tracing::error!(
+            why,
+            failures = state.x11.failures,
+            "Xwayland keeps failing; X11 apps will not run until Hyalo restarts"
+        );
+        return;
+    }
+    if state.x11.restart.is_some() {
+        return;
+    }
+    let delay = restart_delay(state.x11.failures - 1);
+    tracing::warn!(why, ?delay, attempt = state.x11.failures, "Xwayland went away; restarting it");
+    let token = state
+        .loop_handle
+        .insert_source(Timer::from_duration(delay), |_, _, state| {
+            state.x11.restart = None;
+            start(state);
+            TimeoutAction::Drop
+        });
+    state.x11.restart = token.ok();
 }
 
 impl Hyalo {
@@ -162,6 +318,9 @@ impl Hyalo {
     /// `Gtk/CursorThemeName`); Qt, Wine, Xft, Xcursor and most others the resource database on
     /// the root window (what `xrdb` writes), which nobody fills on Xwayland but us.
     pub fn update_x11_resources(&mut self) {
+        if self.x11.client.is_none() {
+            return; // down (or restarting): the kept WM is dead, see XState::wm
+        }
         let scale = self.x11.scale.max(1.0);
         let dpi = 96.0 * scale;
         let theme = self.config.cursor.theme.clone();
@@ -192,6 +351,9 @@ impl Hyalo {
 
     /// The arrow over the X root window: what a client that sets no cursor of its own shows.
     pub fn set_x11_cursor(&mut self) {
+        if self.x11.client.is_none() {
+            return;
+        }
         let scale = self.x11.scale.max(1.0);
         let cursors = crate::cursor::Cursors::load(&self.config.cursor.theme, self.config.cursor.size);
         let Some(image) = cursors.arrow(scale) else { return };
@@ -281,8 +443,17 @@ impl XWaylandShellHandler for Hyalo {
 }
 
 impl XwmHandler for Hyalo {
-    fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
-        self.x11.wm.as_mut().expect("the X11 window manager")
+    fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm {
+        // Never cleared once set (XState::wm): events queued before a disconnect are
+        // handled against the dead WM — their windows are already gone from the desktop,
+        // so the handlers below find nothing to act on — instead of panicking here. An
+        // event from a previous instance after a restart lands on the new WM the same
+        // harmless way; there is no `None` this signature could return instead.
+        let wm = self.x11.wm.as_mut().expect("the X11 window manager");
+        if wm.id() != xwm {
+            tracing::debug!("an X11 event from a previous Xwayland instance");
+        }
+        wm
     }
 
     fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
@@ -443,6 +614,12 @@ impl XwmHandler for Hyalo {
     }
 
     fn unminimize_request(&mut self, _xwm: XwmId, x: X11Surface) {
+        // While locked this must not rearrange the desktop behind the lock screen
+        // (activation.rs has the same guard for the Wayland side).
+        if self.lock.is_locked() {
+            tracing::debug!("X11 unminimize refused: the session is locked");
+            return;
+        }
         if let Some(id) = self.x11_managed(&x) {
             self.focus_window(Some(id));
         }
@@ -510,14 +687,15 @@ impl XwmHandler for Hyalo {
         }
     }
 
-    fn disconnected(&mut self, _xwm: XwmId) {
-        tracing::warn!("Xwayland went away: X11 apps will not run until Hyalo restarts");
-        self.x11.wm = None;
-        self.wm.x11_overrides.clear();
-        let gone: Vec<Window> = self.wm.windows.iter().filter(|m| m.window.x11_surface().is_some()).map(|m| m.window.clone()).collect();
-        for w in gone {
-            self.window_destroyed(&w);
+    fn disconnected(&mut self, xwm: XwmId) {
+        // A previous instance disconnecting after its replacement started must not tear
+        // the new one down.
+        if self.x11.wm.as_ref().is_some_and(|wm| wm.id() != xwm) {
+            return;
         }
+        // The WM itself stays in `x11.wm`, dead, until the restart replaces it (see
+        // XState::wm); everything else is cleared and the restart scheduled.
+        xwayland_gone(self, "Xwayland disconnected");
     }
 }
 
@@ -577,4 +755,20 @@ pub fn wants_floating(x: &X11Surface) -> bool {
         return true;
     }
     matches!((x.min_size(), x.max_size()), (Some(min), Some(max)) if min.w > 0 && min == max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_backoff_doubles_to_a_cap() {
+        assert_eq!(restart_delay(0), Duration::from_secs(1));
+        assert_eq!(restart_delay(1), Duration::from_secs(2));
+        assert_eq!(restart_delay(2), Duration::from_secs(4));
+        assert_eq!(restart_delay(3), Duration::from_secs(8));
+        assert_eq!(restart_delay(4), Duration::from_secs(16));
+        assert_eq!(restart_delay(5), Duration::from_secs(30));
+        assert_eq!(restart_delay(100), Duration::from_secs(30));
+    }
 }

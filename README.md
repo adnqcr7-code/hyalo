@@ -15,7 +15,11 @@ what is drawn and how, the glass, the layers, the rules.
 | Path | What |
 |---|---|
 | `compositor/` | the compositor; its binary `veltrix-hyalo` is also the CLI (`veltrix-hyalo msg …`) |
-| `protocols/` | our Wayland protocols (XML), shared with the client side in `lib/veltrix-wl` |
+| `crates/` | `veltrix-access` (who may talk to the compositor) and `veltrix-corner` (rounded-corner shader), path dependencies that also build standalone |
+| `protocols/` | our Wayland protocols (XML), shared with the client side in the veltrix repo's `lib/veltrix-wl` |
+| `config/hyalo/` | the shipped `hyalo.toml` (installed to `/usr/share/veltrix/hyalo/`) |
+| `session/` | session helpers the autostart runs (`start-shell`, `restore-wallpaper`) |
+| `tokens/` | vendored design tokens the tests check the code against (`capsule.json`) |
 | `scripts/` | development harnesses (below) |
 
 ## Build
@@ -23,20 +27,24 @@ what is drawn and how, the glass, the layers, the rules.
     cargo build --release
 
 Needs `rust`, `seatd` (libseat), `libinput`, `libdisplay-info`, `mesa`, `libxkbcommon`, and `pango` +
-`cairo` (the title bar's text).
-`cargo test` runs the unit tests; CI also runs `cargo clippy --all-targets -- -D warnings`.
+`cairo` (the title bar's text), as development packages (their `pkg-config` files).
+`cargo test` runs the unit tests. There is no CI in this repo yet; the gate to run by hand
+is `cargo clippy --all-targets --locked -- -D warnings`.
 
 ## Run
 
-    veltrix-hyalo --winit -c gtk4-widget-factory    # in a window of your current session
-    veltrix-hyalo                                   # on a VT, as a real session (DRM/KMS)
-    veltrix-hyalo msg outputs                       # ask the running one
+    ./target/release/veltrix-hyalo --winit -c gtk4-widget-factory   # in a window of your current session
+    ./target/release/veltrix-hyalo                                  # on a VT, as a real session (DRM/KMS)
+    veltrix-hyalo msg outputs                       # ask the running one (installed binary, or the path above)
     veltrix-hyalo msg windows                       # every window, its workspace and state
     veltrix-hyalo msg do workspace 3                # a window-manager command, as in a binding
     veltrix-hyalo msg config                        # the configuration in force
     veltrix-hyalo msg settings '{"input":{"keyboard":{"numlock":true}}}'   # what Settings does
 
-The session entry the greeter lists is "Veltrix — Hyalo preview" (`config/wayland-sessions/`).
+The session entry the greeter lists is "Veltrix — Hyalo preview". That entry, the session
+launcher and the Rust shell live in the [veltrix](https://github.com/adnqcr7-code/veltrix)
+repo, not this one — this repo alone builds and runs the compositor, it does not install a
+login session (see "On your own machine" below).
 `Ctrl+Alt+Backspace` ends a Hyalo session — the way out while nothing else is.
 
 Configuration: `/usr/share/veltrix/hyalo/hyalo.toml` (shipped), then
@@ -46,6 +54,14 @@ watched. Runtime changes go through IPC, never by rewriting a file. The shipped 
 layout), the per-workspace floating/tiling default, and the key bindings — the same set as the
 Hyprland session; `[binds]` syntax in `compositor/src/binds.rs`, the commands in
 `compositor/src/wm/actions.rs`.
+
+Displays need no configuration: on boot and on hotplug Hyalo reads each monitor/TV's
+physical size and advertised modes and applies the native resolution at its best refresh
+rate with a scale from its real DPI (`display/model.rs` `resolve`/`auto_scale`). Auto only
+fills fields the user has not set — per field, what was changed in Settings wins first, then
+the settings file, then `hyalo.toml`, then auto, then shipped defaults; auto values are
+never written into the user's files. `veltrix-hyalo msg outputs` shows the auto choice and
+where each setting in force came from. Full behaviour: `AUTO-DISPLAY-2026-12-19.md`.
 
 A crash leaves a report in `~/.local/state/veltrix/hyalo/`, which `veltrix-doctor` lists.
 
@@ -57,24 +73,36 @@ real GPU, and screenshot it.
     scripts/headless-shot.sh out.png 5 gtk4-widget-factory
     scripts/headless-shell.sh out.png 25          # the real shell, sealed off (sandboxed-shell.sh)
 
+`headless-shot.sh` works from this repo alone (needs `cage` and `grim`), but
+grim now needs the `allow-screenshot` consent toggle (Settings → AI) inside
+the nested session, as any external capture client does; with it off the
+script fails honestly instead of reporting a screenshot it never took.
+`headless-shell.sh`/`sandboxed-shell.sh` run the real Veltrix shell, so they need a
+veltrix checkout (`VELTRIX_REPO=…` or an argument); `scripts/check-observe-headless.sh`
+likewise needs the toolkit's probe examples. Both refuse up front, naming what is
+missing, when those pieces are not there.
+
 `HYALO_CONTROL` (a FIFO) feeds pointer and key events straight to the seat — synthetic motion
 through a headless host never reaches a nested window. Verbs in `compositor/src/control.rs`.
 
 ## On your own machine (a dev install)
 
-    hyalo/scripts/install-preview.sh              # build, then install the session (sudo)
-    hyalo/scripts/install-preview.sh --uninstall
+    scripts/install-preview.sh              # build, then install the session (sudo)
+    scripts/install-preview.sh --uninstall
+
+Installing the preview *session* needs the veltrix monorepo around Hyalo: the Rust shell
+(`toolkit/`), the session launcher and its unit (`bin/`), the greeter entry (`config/`)
+and the glass-token export (`scripts/`) are not in this standalone repo. Run from here,
+the script says exactly that and installs nothing; run it as `hyalo/scripts/install-preview.sh`
+inside a veltrix checkout for the real install. `--uninstall` works from either layout.
 
 The `veltrix-hyalo` package needs the `veltrix` package, which a dev install removes, so
 this script puts the same files where the package would and touches nothing else. The greeter
-lists "Veltrix — Hyalo preview" from its next start.
+lists "Veltrix — Hyalo preview" from its next start. Hyalo starts the Rust shell (bar, dock
+and panels in one process) exclusively from the next login. It needs veltrix-sessiond from
+the same checkout, which veltrix's `install.sh` installs.
 
-It also installs the native (Rust) dock, which the preview session runs instead of the TS one
-from the next login with `gsettings set org.veltrix.dock native-preview true` (`false` to go
-back; `toolkit/shell/DOCK.md` §1). It needs veltrix-sessiond's unit from the same checkout,
-which `install.sh` installs.
-
-    hyalo/scripts/measure-session.sh [seconds]    # run once on Hyprland, once on Hyalo
+    scripts/measure-session.sh [seconds]    # run once on Hyprland, once on Hyalo
 
 The same scene in either session — the shell with the Control Center open, blur off, your
 wallpaper still and then an animated one — with mean `gpu_busy_percent` and the compositor's
@@ -91,7 +119,7 @@ changed there is a no-go, not a PR (#679). To move the pin:
 3. Read Smithay's `CHANGELOG.md` between the two revisions for behaviour changes, especially
    around `OutputDamageTracker`, `DrmCompositor` and framebuffer effects (the glass,
    `compositor/src/render/glass.rs`, rides on that mechanism).
-4. Run the harnesses above and the CI job; on hardware, a session in the VM.
+4. Run the harnesses above plus `cargo test` and clippy; on hardware, a session in the VM.
 
 ## Licence
 

@@ -13,6 +13,7 @@ pub mod drawn;
 pub mod glass;
 pub mod glass_gl;
 pub mod glass_tokens;
+mod memo;
 pub mod mirror;
 pub mod scrim;
 pub mod snapshot;
@@ -138,6 +139,7 @@ smithay::backend::renderer::element::render_elements! {
     pub OutputElement<R> where R: HyaloRenderer;
     Surface=WaylandSurfaceRenderElement<R>,
     Drawn=drawn::Clipped<WaylandSurfaceRenderElement<R>>,
+    DrawnScaled=drawn::Clipped<window::AtScale<WaylandSurfaceRenderElement<R>>>,
     DrawnChange=drawn::DrawnChange,
     Scaled=window::AtScale<WaylandSurfaceRenderElement<R>>,
     Rounded=window::RoundedElement<R>,
@@ -156,6 +158,7 @@ impl<R: HyaloRenderer> std::fmt::Debug for OutputElement<R> {
         match self {
             Self::Surface(e) => f.debug_tuple("Surface").field(e).finish(),
             Self::Drawn(e) => f.debug_tuple("Drawn").field(e).finish(),
+            Self::DrawnScaled(e) => f.debug_tuple("DrawnScaled").field(e).finish(),
             Self::DrawnChange(e) => f.debug_tuple("DrawnChange").field(e).finish(),
             Self::Scaled(e) => f.debug_tuple("Scaled").field(e).finish(),
             Self::Rounded(e) => f.debug_tuple("Rounded").field(e).finish(),
@@ -217,14 +220,14 @@ fn push_surface_over_glass<R: HyaloRenderer>(
         // A tree with layers a client handed Hyalo to animate (protocols/layers.rs) is drawn
         // where they are shown, whole: its drawn region (#761) describes the buffer at rest.
         if let Some(layered) = crate::protocols::layers::render_tree(renderer, s, loc, scale, output_size, kind, when) {
-            out.extend(layered.interleave(|e| window::inked_element(renderer, &inked, e, when), layer_paint));
+            out.extend(layered.interleave(|e| window::inked_element(renderer, &inked, e, when, None), layer_paint));
         } else {
             let elements: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(renderer, s, loc, scale, 1.0, kind);
             // A surface that declared where it draws (#761) is drawn only there, and repainted where
-            // that changed. (Its ink coverage is not drawn: the drawn region's own element draws it.)
+            // that changed.
             let plain = |inner: WaylandSurfaceRenderElement<R>, renderer: &mut R| {
                 if inked.iter().any(|(id, _)| id == smithay::backend::renderer::element::Element::id(&inner)) {
-                    window::inked_element(renderer, &inked, window::AtScale { inner, scale, clip: None }, when)
+                    window::inked_element(renderer, &inked, window::AtScale { inner, scale, clip: None }, when, None)
                 } else {
                     OutputElement::Surface(inner)
                 }
@@ -235,8 +238,17 @@ fn push_surface_over_glass<R: HyaloRenderer>(
                     match &d.rects {
                         None => out.extend(elements.into_iter().map(|e| plain(e, renderer))),
                         Some(rects) => {
+                            // Drawn only there, and in its ink where it declared
+                            // coverage: the region clips the inked element, it
+                            // does not replace it (S8).
                             let region = drawn::region_on_output(rects, loc, scale);
-                            out.extend(elements.into_iter().map(|inner| OutputElement::Drawn(drawn::Clipped { inner, region: region.clone() })));
+                            out.extend(elements.into_iter().map(|inner| {
+                                if inked.iter().any(|(id, _)| id == smithay::backend::renderer::element::Element::id(&inner)) {
+                                    window::inked_element(renderer, &inked, window::AtScale { inner, scale, clip: None }, when, Some(region.clone()))
+                                } else {
+                                    OutputElement::Drawn(drawn::Clipped { inner, region: region.clone() })
+                                }
+                            }));
                         }
                     }
                     let tree = smithay::desktop::utils::bbox_from_surface_tree(s, (0, 0));
@@ -281,10 +293,10 @@ pub(super) fn push_tree<R: HyaloRenderer>(
 ) {
     let inked = window::inked_surfaces(surface);
     match crate::protocols::layers::render_tree(renderer, surface, location, scale, output_size, kind, when) {
-        Some(layered) => out.extend(layered.interleave(|e| window::inked_element(renderer, &inked, e, when), layer_paint)),
+        Some(layered) => out.extend(layered.interleave(|e| window::inked_element(renderer, &inked, e, when, None), layer_paint)),
         None => {
             let elements: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(renderer, surface, location, scale, 1.0, kind);
-            out.extend(elements.into_iter().map(|inner| window::inked_element(renderer, &inked, window::AtScale { inner, scale, clip: None }, when)));
+            out.extend(elements.into_iter().map(|inner| window::inked_element(renderer, &inked, window::AtScale { inner, scale, clip: None }, when, None)));
         }
     }
     push_material(out, surface, location, scale, output_size, when);
@@ -441,7 +453,6 @@ fn scene_elements<R: HyaloRenderer>(
     // windows and the shell's layers are not drawn at all, not even under an opaque sheet. A new
     // lock shows the session until its lock surface here has drawn (`draws_locked`).
     if state.lock.draws_locked(output) {
-        state.lock.note_rendered(output);
         if let Some(surface) = state.lock.surface_for(output) {
             push_surface(&mut out, renderer, surface, Point::from((0, 0)), scale, output_size, false, state.when);
         }
@@ -501,6 +512,10 @@ fn scene_elements<R: HyaloRenderer>(
                     }
                     Err(err) => tracing::debug!(%err, id = m.id, "no picture of an opening window"),
                 }
+            } else if let Some(surface) = crate::wm::surface_of(w) {
+                // Not opening: the picture kept for its opening is let go
+                // (render/snapshot.rs), not held for its whole life.
+                snapshot::release(&surface);
             }
             push_window(out, renderer, state, w, place, output_geo.loc, scale, output_size);
         }

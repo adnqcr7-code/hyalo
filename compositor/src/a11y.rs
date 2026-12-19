@@ -12,6 +12,11 @@
 //! and Orca is the one name (`ALLOWED`); a sandboxed app cannot own it. A caller that leaves the
 //! bus loses its watch and its grabs at once, so a crashed reader cannot keep keys swallowed.
 //!
+//! **While the session is locked the monitor hears and takes nothing** (input.rs): the lock
+//! screen's password is not the reader's to hear, and a grab must never swallow the typing
+//! that unlocks, nor the VT switch that leaves. The built-in keys are likewise never the
+//! reader's, locked or not.
+//!
 //! **What is consumed** is Mutter's rule, ported as it is: a grabbed key is not delivered, its
 //! release neither (paired by keycode, not keysym — Shift may be let go in between), and the
 //! reader's modifier pressed TWICE within the repeat delay goes through as itself (so Caps Lock
@@ -137,6 +142,17 @@ impl Monitor {
             self.held.remove(&key.keycode).is_some()
         };
         (listeners, Outcome { consume, skip_xkb: first && consume })
+    }
+
+    /// Every held key is forgotten: VT switch, device removal, lock (input.rs
+    /// `reset_key_tracking`). A press consumed before it whose release never arrives must
+    /// not make the next press of that keycode consumed too, nor pair with a later release.
+    pub fn reset(&mut self) {
+        self.held.clear();
+        self.passed_modifiers.clear();
+        self.last_keysym = 0;
+        self.last_time = 0;
+        self.saw_first_release = false;
     }
 
     fn gone(&mut self, name: &str) {
@@ -348,6 +364,21 @@ mod tests {
         assert!(!m.key(&key(43, H, true, 0), DELAY).1.consume);
         m.clients.insert(":1.7".into(), Client { grab_all: true, ..Default::default() });
         assert!(!m.key(&key(43, H, false, 10), DELAY).1.consume);
+    }
+
+    #[test]
+    fn a_reset_forgets_held_keys() {
+        let mut m = orca();
+        m.clients.get_mut(":1.7").unwrap().grab_all = true;
+        assert!(m.key(&key(43, H, true, 0), DELAY).1.consume);
+        // The release happens on another VT and never arrives; after the reset the key is
+        // the app's again, press and release alike.
+        m.reset();
+        m.clients.get_mut(":1.7").unwrap().grab_all = false;
+        m.clients.get_mut(":1.7").unwrap().watch_all = false;
+        assert!(!m.key(&key(43, H, false, 10), DELAY).1.consume);
+        assert!(!m.key(&key(43, H, true, 20), DELAY).1.consume);
+        assert!(!m.key(&key(43, H, false, 30), DELAY).1.consume);
     }
 
     #[test]

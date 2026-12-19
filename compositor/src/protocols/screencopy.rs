@@ -14,7 +14,9 @@
 //! - The pointer is drawn into the frame when the client asks (`overlay_cursor` — wf-recorder
 //!   always does) and `[cursor] recorded` lets it: the recording widget's "Show the pointer".
 //!   Until 2026-10-04 it was never drawn, and a tutorial recorded on Hyalo had no pointer.
-//! - Locked: every frame fails (lock.rs). Not offered to sandboxed clients (sandbox.rs).
+//! - Locked: every frame fails (lock.rs). Not offered to sandboxed clients, and only
+//!   with `allow-screenshot` (or a shell role) — re-checked at every copy, so revoking
+//!   consent stops a recorder that bound while it was on (sandbox.rs).
 
 use std::sync::Mutex;
 
@@ -37,7 +39,9 @@ use smithay::{
 
 use crate::Hyalo;
 
-pub struct ScreencopyGlobal;
+pub struct ScreencopyGlobal {
+    consent: veltrix_access::ConsentWatch,
+}
 
 /// A frame: what it copies, and the buffer size it announced.
 pub struct ScreencopyFrame {
@@ -50,15 +54,36 @@ pub struct ScreencopyFrame {
     size: Mutex<(i32, i32)>,
     /// The client asked for the pointer in the frame.
     overlay_cursor: bool,
+    /// A frame copies once: a second `copy`/`copy_with_damage` fails instead of
+    /// redrawing the screen again for whoever kept the object.
+    used: Mutex<bool>,
+}
+
+impl ScreencopyFrame {
+    fn new(output: Option<Output>, transform: Transform, region: Option<Rectangle<i32, Logical>>, size: (i32, i32), overlay_cursor: bool) -> Self {
+        Self { output, transform, region, size: Mutex::new(size), overlay_cursor, used: Mutex::new(false) }
+    }
+    /// Claims the frame's one copy; false when it already had it.
+    fn claim(&self) -> bool {
+        let mut used = self.used.lock().unwrap();
+        !std::mem::replace(&mut *used, true)
+    }
 }
 
 /// `copy_with_damage` requests waiting for their output's next frame.
 #[derive(Default)]
 pub struct PendingCopies(pub Vec<(ZwlrScreencopyFrameV1, WlBuffer)>);
 
-pub fn init(dh: &DisplayHandle) {
-    dh.create_global::<Hyalo, ZwlrScreencopyManagerV1, _>(3, ScreencopyGlobal);
+pub fn init(dh: &DisplayHandle, consent: veltrix_access::ConsentWatch) {
+    dh.create_global::<Hyalo, ZwlrScreencopyManagerV1, _>(3, ScreencopyGlobal { consent });
 }
+
+/// Copy requests waiting at once, across every client: a recorder needs one per
+/// output; past this they fail instead of queueing a repaint storm (#5).
+const MAX_PENDING: usize = 64;
+/// The largest frame copied, in pixels (8K is 33M): a region is clamped to its
+/// output first, so this only refuses absurd outputs/regions outright (#17).
+const MAX_PIXELS: i64 = 64 * 1024 * 1024;
 
 impl GlobalDispatch2<ZwlrScreencopyManagerV1, Hyalo> for ScreencopyGlobal {
     fn bind(
@@ -69,12 +94,12 @@ impl GlobalDispatch2<ZwlrScreencopyManagerV1, Hyalo> for ScreencopyGlobal {
         resource: New<ZwlrScreencopyManagerV1>,
         data_init: &mut DataInit<'_, Hyalo>,
     ) {
-        data_init.init(resource, ScreencopyGlobal);
+        data_init.init(resource, ScreencopyGlobal { consent: self.consent.clone() });
     }
 
-    /// Not for a sandboxed client (sandbox.rs).
+    /// Not for a sandboxed client, and only with screenshot consent (sandbox.rs).
     fn can_view(&self, client: &Client) -> bool {
-        crate::sandbox::unrestricted(client)
+        crate::sandbox::capture_allowed(client, &self.consent)
     }
 }
 
@@ -92,22 +117,39 @@ impl Dispatch2<ZwlrScreencopyManagerV1, Hyalo> for ScreencopyGlobal {
         let (frame, output, region, overlay_cursor) = match request {
             Request::CaptureOutput { frame, output, overlay_cursor } => (frame, output, None, overlay_cursor != 0),
             Request::CaptureOutputRegion { frame, output, x, y, width, height, overlay_cursor } => {
-                (frame, output, Some(Rectangle::new((x, y).into(), (width, height).into())), overlay_cursor != 0)
+                // A negative client size must not reach Rectangle::new (Smithay
+                    // asserts on it): an empty region, which the clamp below refuses.
+                    (frame, output, Some(Rectangle::new((x, y).into(), (width.max(0), height.max(0)).into())), overlay_cursor != 0)
             }
             Request::Destroy => return,
             _ => return,
         };
         let Some(output) = Output::from_resource(&output) else {
-            let frame = data_init.init(
-                frame,
-                ScreencopyFrame { output: None, transform: Transform::Normal, region: None, size: Mutex::new((0, 0)), overlay_cursor },
-            );
+            let frame = data_init.init(frame, ScreencopyFrame::new(None, Transform::Normal, None, (0, 0), overlay_cursor));
             frame.failed();
             return;
         };
+        // The region is the client's word: clamp it to the output it names, or a
+        // 32768x32768 declaration makes the copy loop write gigabytes (#17).
+        let region = match region {
+            Some(r) => match output_logical_size(state, &output).and_then(|s| clamp_region(r, s)) {
+                Some(clamped) => Some(clamped),
+                None => {
+                    let frame = data_init.init(frame, ScreencopyFrame::new(None, Transform::Normal, None, (0, 0), overlay_cursor));
+                    frame.failed();
+                    return;
+                }
+            },
+            None => None,
+        };
         let transform = output.current_transform();
         let size = buffer_size(state, &output, region);
-        let frame = data_init.init(frame, ScreencopyFrame { output: Some(output), transform, region, size: Mutex::new(size), overlay_cursor });
+        if i64::from(size.0) * i64::from(size.1) > MAX_PIXELS {
+            let frame = data_init.init(frame, ScreencopyFrame::new(None, Transform::Normal, None, (0, 0), overlay_cursor));
+            frame.failed();
+            return;
+        }
+        let frame = data_init.init(frame, ScreencopyFrame::new(Some(output), transform, region, size, overlay_cursor));
         let Some((w, h)) = Some(size).filter(|(w, h)| *w > 0 && *h > 0) else {
             frame.failed();
             return;
@@ -132,10 +174,32 @@ impl Dispatch2<ZwlrScreencopyFrameV1, Hyalo> for ScreencopyFrame {
     ) {
         use zwlr_screencopy_frame_v1::Request;
         match request {
-            Request::Copy { buffer } => copy_now(state, resource, &buffer, false),
+            Request::Copy { buffer } => {
+                if claim_frame(resource) {
+                    copy_now(state, resource, &buffer, false);
+                } else {
+                    resource.failed();
+                }
+            }
             // Not a redraw of our own: the next frame the screen draws anyway answers it, so a
             // still screen records nothing (RecordingConfig.ts's "follow the compositor").
-            Request::CopyWithDamage { buffer } => state.screencopy_pending.0.push((resource.clone(), buffer)),
+            // One pending copy per frame object and a global cap (#5): a client queueing
+            // 100k of these used to get 100k redraws inside one repaint.
+            Request::CopyWithDamage { buffer } => {
+                if !claim_frame(resource) {
+                    resource.failed();
+                } else {
+                    // Dead clients' entries and, at the cap, the oldest waiter
+                    // (told it failed) make room: a client queueing copies for
+                    // a DPMS-off output must not starve recorders forever.
+                    state.screencopy_pending.0.retain(|(f, _)| f.is_alive());
+                    while state.screencopy_pending.0.len() >= MAX_PENDING {
+                        let (old, _) = state.screencopy_pending.0.remove(0);
+                        old.failed();
+                    }
+                    state.screencopy_pending.0.push((resource.clone(), buffer));
+                }
+            }
             _ => {}
         }
     }
@@ -191,9 +255,36 @@ pub fn to_buffer(t: Transform, x: usize, y: usize, w: usize, h: usize) -> (usize
     }
 }
 
+fn claim_frame(frame: &ZwlrScreencopyFrameV1) -> bool {
+    frame.data::<ScreencopyFrame>().is_some_and(|d| d.claim())
+}
+
+/// The output's logical size, for clamping a capture region to it.
+fn output_logical_size(state: &Hyalo, output: &Output) -> Option<smithay::utils::Size<i32, Logical>> {
+    state
+        .space
+        .output_geometry(output)
+        .map(|g| g.size)
+        .or_else(|| crate::mirror::physical_geometry(output).map(|g| g.size))
+}
+
+/// `region` cut down to the output's box; None when nothing of it is on the output.
+fn clamp_region(region: Rectangle<i32, Logical>, size: smithay::utils::Size<i32, Logical>) -> Option<Rectangle<i32, Logical>> {
+    let x0 = region.loc.x.clamp(0, size.w);
+    let y0 = region.loc.y.clamp(0, size.h);
+    let x1 = region.loc.x.saturating_add(region.size.w).clamp(0, size.w);
+    let y1 = region.loc.y.saturating_add(region.size.h).clamp(0, size.h);
+    (x1 > x0 && y1 > y0).then(|| Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()))
+}
+
 fn copy_now(state: &mut Hyalo, frame: &ZwlrScreencopyFrameV1, buffer: &WlBuffer, damage: bool) {
     let Some(data) = frame.data::<ScreencopyFrame>() else { return };
-    if state.lock.is_locked() {
+    // Consent is re-checked at copy time, not only at bind: revoking
+    // allow-screenshot stops a recorder that is already bound (sandbox.rs).
+    let consented = frame
+        .client()
+        .is_some_and(|c| crate::sandbox::capture_allowed(&c, &state.consent));
+    if !consented || state.lock.is_locked() {
         frame.failed();
         return;
     }
@@ -309,6 +400,19 @@ mod tests {
         assert_eq!(to_buffer(Transform::Normal, 3, 1, 10, 4), (3, 1));
         // The winit output: what wf-recorder's `vflip` undoes.
         assert_eq!(to_buffer(Transform::Flipped180, 3, 1, 10, 4), (3, 2));
+    }
+
+    #[test]
+    fn a_region_is_clamped_to_its_output() {
+        let size = (1920, 1080).into();
+        let r = |x, y, w, h| Rectangle::new((x, y).into(), (w, h).into());
+        // The #17 declaration: 32768x32768 becomes the output, no more.
+        assert_eq!(clamp_region(r(0, 0, 32768, 32768), size), Some(r(0, 0, 1920, 1080)));
+        assert_eq!(clamp_region(r(-100, -50, 400, 200), size), Some(r(0, 0, 300, 150)));
+        assert_eq!(clamp_region(r(1900, 1000, i32::MAX, i32::MAX), size), Some(r(1900, 1000, 20, 80)));
+        assert_eq!(clamp_region(r(5000, 0, 100, 100), size), None, "wholly off the output");
+        assert_eq!(clamp_region(r(10, 10, 0, 100), size), None, "empty");
+        // (A negative client size is clamped to empty before it can reach here.)
     }
 
     #[test]

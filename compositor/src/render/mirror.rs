@@ -12,7 +12,7 @@ use smithay::{
             Bind, Color32F, ContextId, Offscreen, Renderer,
             damage::OutputDamageTracker,
             element::{
-                Id, Kind, RenderElementStates,
+                Kind, RenderElementStates,
                 solid::{SolidColorBuffer, SolidColorRenderElement},
             },
             gles::{GlesRenderer, GlesTexture},
@@ -110,9 +110,6 @@ pub fn elements<R: HyaloRenderer>(
             cache.error = Some(error);
         }
     }
-    if state.lock.draws_locked(&crate::mirror::scene(output)) {
-        state.lock.note_rendered(output);
-    }
     out.extend(black_elements(output));
     out
 }
@@ -131,22 +128,15 @@ fn compose(
     let context = gles.context_id();
     let mut cache = stored(output).borrow_mut();
     if cache.canvas.as_ref().is_none_or(|c| {
-        c.source != source || c.context != context || c.picture.size != size || c.scale != scale
+        c.source != source || c.context != context || c.picture.size() != size || c.scale != scale
     }) {
         let texture: GlesTexture = gles
             .create_buffer(Fourcc::Abgr8888, (size.w, size.h).into())
             .map_err(|e| e.to_string())?;
         cache.canvas = Some(Canvas {
             source: source.clone(),
-            context,
-            picture: Snapshot {
-                texture,
-                size,
-                frame: Rectangle::from_size(size.to_f64()),
-                scale,
-                id: Id::new(),
-                commit: Default::default(),
-            },
+            context: context.clone(),
+            picture: Snapshot::new(texture, context, size, Rectangle::from_size(size.to_f64()), scale),
             tracker: OutputDamageTracker::new(size, scale, Transform::Normal),
             scale,
             states: Default::default(),
@@ -161,8 +151,9 @@ fn compose(
         })
         .collect::<Vec<_>>();
     {
+        let mut texture = c.picture.texture();
         let mut fb = gles
-            .bind(&mut c.picture.texture)
+            .bind(&mut texture)
             .map_err(|e| e.to_string())?;
         let result = c
             .tracker
@@ -171,10 +162,12 @@ fn compose(
         // Canvas rendering and subsequent sampling share this GlesRenderer/context.
         // GL orders those commands; waiting for completion here would stall calloop.
         c.states = result.states;
+        // The follower repaints only where the canvas actually changed:
+        // new content moves the picture's generation, and the element
+        // built below is committed by that, its place and its fade — an
+        // unchanged canvas keeps its commit (#33).
         if result.damage.is_some() {
-            let mut commit = c.picture.commit.get();
-            commit.increment();
-            c.picture.commit.set(commit);
+            c.picture.redrawn();
         }
     }
     Ok(SnapshotElement::new(

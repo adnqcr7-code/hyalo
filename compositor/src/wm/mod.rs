@@ -244,6 +244,13 @@ pub struct Wm {
     pub active: HashMap<String, i32>,
     /// A special workspace shown over an output.
     pub special_shown: HashMap<String, i32>,
+    /// The workspace an output was showing when it went away, by connector name: when it
+    /// comes back it shows that one again, not the first of its home workspaces by id —
+    /// unplug/replug used to land on workspace 1 with the keyboard still on a window of
+    /// the workspace that had been showing, now hidden (`outputs_changed`).
+    pub shown_before: HashMap<String, i32>,
+    /// The same, for a special workspace shown over the output when it went away.
+    pub special_before: HashMap<String, i32>,
     pub focused: Option<WindowId>,
     /// The window control under the pointer, drawn hovered (render/controls.rs).
     pub controls_hover: Option<ControlsHover>,
@@ -480,12 +487,15 @@ pub fn title(window: &Window) -> String {
     toplevel_data(window, |d| d.title.clone()).flatten().unwrap_or_default()
 }
 
-/// The window's process: a Wayland client's, by its socket; an X11 window's as the X server
-/// knows it — the X resource extension (the kernel's answer for its connection), else the
-/// `_NET_WM_PID` it declares — never Xwayland's, which is Hyalo's own child.
+/// The window's process, authenticated only: a Wayland client's, by its socket; an X11
+/// window's as the X server knows it — the X resource extension, the kernel's answer for
+/// its connection. Never the `_NET_WM_PID` property: that is set by the client itself, to
+/// anything — believed, a window could name pid -1 and a kill-window would SIGKILL every
+/// process the user owns. And never Xwayland's, which is Hyalo's own child. No
+/// authenticated answer, no pid.
 pub fn window_pid(window: &Window, dh: &smithay::reexports::wayland_server::DisplayHandle) -> Option<i32> {
     if let Some(x) = window.x11_surface() {
-        return x.get_client_pid().ok().or_else(|| x.pid()).map(|p| p as i32);
+        return x.get_client_pid().ok().and_then(|p| i32::try_from(p).ok());
     }
     let surface = window.toplevel()?.wl_surface().clone();
     dh.get_client(smithay::reexports::wayland_server::Resource::id(&surface)).ok()?.get_credentials(dh).ok().map(|c| c.pid)
@@ -563,6 +573,23 @@ impl Hyalo {
             .or_else(|| self.space.outputs().next().cloned())
     }
 
+    /// The pointer's focus made to match what is under it now, after the layout changed
+    /// beneath a stationary pointer (a workspace switch, a close, a minimize): pointer
+    /// focus otherwise only moves on motion, so the next click lands on the window that
+    /// WAS there. Only when the pointer is on `output` — refreshing from another output
+    /// would also move `focused_output` to the pointer's, undoing a focus change the
+    /// keyboard just made elsewhere. Never mid-grab: the grab owns the pointer, and a
+    /// synthesized motion would be routed back into it.
+    pub(crate) fn refresh_pointer_focus_on(&mut self, output: &str) {
+        if self.wm.grab.is_some() {
+            return;
+        }
+        let Some(pos) = self.seat.get_pointer().map(|p| p.current_location()) else { return };
+        if self.space.output_under(pos).next().is_some_and(|o| o.name() == output) {
+            self.refresh_pointer_focus();
+        }
+    }
+
     /// The usable area of an output: what the bar and dock leave, global coordinates.
     pub fn work_area(&self, output: &Output) -> Rect {
         let Some(og) = self.space.output_geometry(output) else { return Rect::default() };
@@ -593,17 +620,23 @@ impl Hyalo {
             return *ws;
         }
         // A workspace that belongs here and is not shown elsewhere, else the lowest free number.
+        // One with no home yet was made while no output existed (`window_created`): the first
+        // output to show it becomes its home, or its windows would wait on a workspace no
+        // output ever claims.
         let shown: Vec<i32> = self.wm.active.values().copied().collect();
         let id = self
             .wm
             .workspaces
             .values()
-            .find(|w| w.is_numbered() && w.home == output && !shown.contains(&w.id))
+            .find(|w| w.is_numbered() && (w.home == output || w.home.is_empty()) && !shown.contains(&w.id))
             .map(|w| w.id)
             .unwrap_or_else(|| (1..).find(|i| !self.wm.workspaces.contains_key(i)).unwrap());
         self.ensure_workspace(id, output);
         if let Some(w) = self.wm.workspaces.get_mut(&id) {
             w.output = output.into();
+            if w.home.is_empty() {
+                w.home = output.into();
+            }
         }
         self.wm.active.insert(output.into(), id);
         self.wm.dirty_workspaces = true;
@@ -674,9 +707,29 @@ impl Hyalo {
         let output = self.focused_output().map(|o| o.name()).unwrap_or_default();
         // A special workspace shown over the output takes the windows opened there, as on
         // Hyprland — the scratchpad is opened to be filled.
-        let workspace = match self.wm.special_shown.get(&output).copied() {
-            Some(s) => s,
-            None => self.active_workspace(&output),
+        let workspace = if output.is_empty() {
+            // No output at all (every monitor off): it waits on the workspace the user was
+            // last on, placed when an output returns (`outputs_changed` retries the map).
+            // Making an active workspace for the empty output instead left it homed nowhere,
+            // and the returning monitor showed a fresh workspace over it.
+            match self
+                .wm
+                .focused
+                .and_then(|f| self.wm.get(f))
+                .map(|m| m.workspace)
+                .or_else(|| self.wm.active.values().next().copied())
+            {
+                Some(ws) => ws,
+                None => {
+                    self.ensure_workspace(1, "");
+                    1
+                }
+            }
+        } else {
+            match self.wm.special_shown.get(&output).copied() {
+                Some(s) => s,
+                None => self.active_workspace(&output),
+            }
         };
         let steam_app = steam_app_id(&app_id(&window));
         self.wm.next_id += 1;
@@ -778,6 +831,21 @@ impl Hyalo {
     pub fn window_mapped(&mut self, window: &Window) {
         let Some(m) = self.wm.by_window(window) else { return };
         let (id, mut ws) = (m.id, m.workspace);
+        // No output to place it on yet (every monitor off): wait, WITHOUT consuming its
+        // rules — `outputs_changed` calls this again when one returns, and the rules must
+        // still be there to apply then, float and centre included. Peeking first says
+        // which workspace the rules would send it to, so that one's output is the test.
+        let peek = self.new_rule_effects(id, false);
+        let target = match &peek.workspace {
+            Some(w) => {
+                let output = self.wm.workspaces.get(&ws).map(|w| w.output.clone()).unwrap_or_default();
+                self.rule_workspace(w, &output)
+            }
+            None => ws,
+        };
+        if self.wm.workspaces.get(&target).and_then(|w| self.output_named(&w.output)).is_none() {
+            return;
+        }
         let fx = self.new_rule_effects(id, true);
         self.apply_look(id, &fx);
         // Its first buffer: now its surface says whether it took the server-side decorations.
@@ -860,11 +928,19 @@ impl Hyalo {
                 self.set_fullscreen(id, Fullscreen::Maximized);
             }
         }
+        // It may have opened under a stationary pointer.
+        self.refresh_pointer_focus_on(&output.name());
     }
 
     pub fn window_destroyed(&mut self, window: &Window) {
         let Some(m) = self.wm.by_window(window) else { return };
         let (id, ws) = (m.id, m.workspace);
+        let output = self.wm.workspaces.get(&ws).map(|w| w.output.clone()).unwrap_or_default();
+        // Destroyed mid-drag: the grab ends with it, or it stays taken until the button is
+        // released — every new grab refused, the resize cursor stuck (wm/grabs.rs).
+        if self.wm.grab.is_some_and(|g| g.id == id) {
+            self.cancel_grab();
+        }
         self.start_closing(id);
         self.wm.closing_taken.retain(|t| *t != id);
         if let Some(w) = self.wm.workspaces.get_mut(&ws) {
@@ -886,6 +962,7 @@ impl Hyalo {
         self.arrange_workspace(ws);
         self.prune_workspaces();
         self.sync_space();
+        self.refresh_pointer_focus_on(&output);
     }
 
     /// A commit of a mapped window: whether it has Hyalo's title bar, and a floating one's
@@ -1036,6 +1113,11 @@ impl Hyalo {
             self.arrange_workspace(ws);
         }
         self.sync_space();
+        // Everything may have moved under a stationary pointer (outputs came or went, the
+        // gaps changed): its focus is re-decided, or the next click goes to what was there.
+        if self.wm.grab.is_none() {
+            self.refresh_pointer_focus();
+        }
     }
 
     /// The space made to match the model: what is visible, where, in what order, and which
@@ -1266,6 +1348,19 @@ impl Hyalo {
         let current = self.wm.active.get(&output).copied();
         if current == Some(id) {
             self.wm.focused_output = Some(output);
+            // Already showing, on whatever output that is: the keyboard goes there too, or
+            // new windows open on that monitor while the user types on the other one. Only
+            // when the focus is not already on this workspace — a scratchpad over it keeps
+            // its focus only until the user asks for the workspace under it by name.
+            let focus_here = self
+                .wm
+                .focused
+                .and_then(|f| self.wm.get(f))
+                .is_some_and(|m| m.workspace == id && !self.wm.is_hidden(m));
+            if !focus_here {
+                let next = self.wm.last_focused_on(id);
+                self.focus_window(next);
+            }
             return;
         }
         if let Some(c) = current {
@@ -1273,16 +1368,27 @@ impl Hyalo {
         }
         self.wm.active.insert(output.clone(), id);
         self.wm.focused_output = Some(output.clone());
-        // Pinned windows go with the output, whatever workspace it shows.
+        // Pinned windows go with the output, whatever workspace it shows. Floating ones
+        // only: a pinned tile would leave its layout behind in the old workspace and sit
+        // as a floating box in the new one — pinning is a floating window's state, and
+        // every route to tiling clears it; this is the guard if one ever slips through.
         let pinned: Vec<WindowId> = self
             .wm
             .windows
             .iter()
-            .filter(|m| m.pinned && current == Some(m.workspace))
+            .filter(|m| m.pinned && m.floating && current == Some(m.workspace))
             .map(|m| m.id)
             .collect();
         for p in pinned {
             self.wm.get_mut(p).unwrap().workspace = id;
+        }
+        // A window being dragged on the workspace just hidden: the drag ends, or the
+        // hidden window is mapped back over the new workspace and follows the pointer,
+        // and letting go focuses it — undoing the switch (wm/grabs.rs).
+        if let Some(g) = self.wm.grab
+            && self.wm.get(g.id).is_some_and(|m| !self.wm.is_visible(m.workspace))
+        {
+            self.cancel_grab();
         }
         self.wm.dirty_workspaces = true;
         self.wm.dirty_windows = true;
@@ -1298,6 +1404,7 @@ impl Hyalo {
         } else {
             self.sync_space();
         }
+        self.refresh_pointer_focus_on(&output);
     }
 
     /// Shows or hides a special workspace over the focused output.
@@ -1306,17 +1413,25 @@ impl Hyalo {
         let id = self.ensure_special(name, &output);
         if self.wm.special_shown.get(&output) == Some(&id) {
             self.wm.special_shown.remove(&output);
+            // A window being dragged on the scratchpad just hidden: the drag ends with it
+            // (as in `show_workspace`), or it follows the pointer over the workspace under.
+            if let Some(g) = self.wm.grab
+                && self.wm.get(g.id).is_some_and(|m| !self.wm.is_visible(m.workspace))
+            {
+                self.cancel_grab();
+            }
             let active = self.active_workspace(&output);
             let next = self.wm.last_focused_on(active);
             self.wm.dirty_workspaces = true;
             self.prune_workspaces();
             self.focus_window(next);
+            self.refresh_pointer_focus_on(&output);
             return;
         }
         // Shown on one output at a time: it comes here from wherever it was.
         self.wm.special_shown.retain(|_, w| *w != id);
         self.wm.special_shown.insert(output.clone(), id);
-        self.wm.workspaces.get_mut(&id).unwrap().output = output;
+        self.wm.workspaces.get_mut(&id).unwrap().output = output.clone();
         self.wm.dirty_workspaces = true;
         self.arrange_workspace(id);
         let next = self.wm.last_focused_on(id);
@@ -1324,6 +1439,7 @@ impl Hyalo {
             Some(n) => self.focus_window(Some(n)),
             None => self.sync_space(),
         }
+        self.refresh_pointer_focus_on(&output);
     }
 
     /// Moves a window to another workspace; with `follow`, the view goes with it.
@@ -1338,23 +1454,41 @@ impl Hyalo {
             self.ensure_workspace(target, &focused_out);
         }
         let to_output = self.wm.workspaces.get(&target).and_then(|w| self.output_named(&w.output));
+        // Dragged there and let go over a workspace nobody sees: the drag ends rather than
+        // carrying a hidden window (the drop itself settles before this is reached, with
+        // the grab already taken — this is for a keyboard move mid-drag).
+        if !follow && !self.wm.is_visible(target) && self.wm.grab.is_some_and(|g| g.id == id) {
+            self.cancel_grab();
+        }
         if let Some(w) = self.wm.workspaces.get_mut(&from) {
             w.layout.remove(id);
         }
         let window = self.wm.get(id).unwrap().window.clone();
         let floating_before = self.wm.get(id).unwrap().floating;
+        // A minimized window is in no layout, wherever it is sent: it only changes its
+        // mind about tiling, and `unminimize` puts it in the layout when it comes back.
+        // Inserted now, it would silently eat tile space on the target while invisible.
+        let hidden = self.wm.get(id).is_some_and(|m| self.wm.is_hidden(m));
         // It takes the target's mode, as a window opened there would — except one that must
         // float (a dialog) or that was floated by hand on a tiling workspace.
         let floated_by_hand = self.workspace_mode(from) == WorkspaceMode::Tiling && floating_before;
         let tiled = self.workspace_mode(target) == WorkspaceMode::Tiling && !wants_floating(&window) && !floated_by_hand;
+        if tiled && !hidden && to_output.is_none() {
+            // No output to measure the tile against (every monitor off): in the layout
+            // anyway, at a nominal area — left out, it would come back floating=false in
+            // no layout at all when the monitors return.
+            if let Some(w) = self.wm.workspaces.get_mut(&target) {
+                w.layout.insert(id, Rect::default(), None, None);
+            }
+        }
         if let Some(o) = &to_output {
-            if tiled {
+            if tiled && !hidden {
                 let area = inset(self.work_area(o), self.config.layout.gaps_out);
                 let near = self.wm.last_focused_on(target);
                 if let Some(w) = self.wm.workspaces.get_mut(&target) {
                     w.layout.insert(id, area, near, None);
                 }
-            } else {
+            } else if !tiled {
                 // Its place relative to the output is kept, pulled inside a smaller one.
                 let og = self.space.output_geometry(o).unwrap_or_default();
                 let area = self.floating_area(o);
@@ -1393,6 +1527,11 @@ impl Hyalo {
             }
             self.prune_workspaces();
             self.sync_space();
+        }
+        for ws in [from, target] {
+            if let Some(output) = self.wm.workspaces.get(&ws).map(|w| w.output.clone()) {
+                self.refresh_pointer_focus_on(&output);
+            }
         }
     }
 
@@ -1445,11 +1584,20 @@ impl Hyalo {
         for id in hidden {
             if let Some(m) = self.wm.get_mut(id) {
                 m.floating = floating;
+                // Tiling clears the pin, as `set_floating` does for a shown window: a
+                // pinned tile restored later would be carried between workspaces by
+                // `show_workspace` with its layout left behind in the old one.
+                if !floating {
+                    m.pinned = false;
+                }
                 self.wm.dirty_windows = true;
             }
         }
         self.arrange_workspace(ws);
         self.sync_space();
+        if let Some(output) = self.wm.workspaces.get(&ws).map(|w| w.output.clone()) {
+            self.refresh_pointer_focus_on(&output);
+        }
     }
 
     pub fn set_floating(&mut self, id: WindowId, floating: bool) {
@@ -1458,7 +1606,41 @@ impl Hyalo {
             return;
         }
         let ws = m.workspace;
-        let Some(output) = self.wm.workspaces.get(&ws).and_then(|w| self.output_named(&w.output)) else { return };
+        // Minimized (or a minimized window's dialog): in no layout, and it stays that way
+        // until restored — only its mind changes, as in `set_all_floating`. Inserted into
+        // the layout now (a late rule matching a renamed minimized window), it would eat
+        // tile space and shrink its visible neighbours while invisible.
+        if self.wm.is_hidden(m) {
+            let m = self.wm.get_mut(id).unwrap();
+            m.floating = floating;
+            if !floating {
+                m.pinned = false;
+            }
+            self.wm.dirty_windows = true;
+            return;
+        }
+        // Tiled or floated under the pointer mid-drag, the grab's idea of the window is
+        // stale: the drag ends (wm/grabs.rs).
+        if self.wm.grab.is_some_and(|g| g.id == id) {
+            self.cancel_grab();
+        }
+        let Some(output) = self.wm.workspaces.get(&ws).and_then(|w| self.output_named(&w.output)) else {
+            // No output to measure against: the flag still changes, and a tile joins its
+            // layout at a nominal area, or it would be floating=false in no layout when
+            // the monitors return. A floating window keeps its box as it was.
+            if !floating {
+                if let Some(w) = self.wm.workspaces.get_mut(&ws) {
+                    w.layout.insert(id, Rect::default(), None, None);
+                }
+                let m = self.wm.get_mut(id).unwrap();
+                m.pinned = false;
+            } else if let Some(w) = self.wm.workspaces.get_mut(&ws) {
+                w.layout.remove(id);
+            }
+            self.wm.get_mut(id).unwrap().floating = floating;
+            self.wm.dirty_windows = true;
+            return;
+        };
         let og = self.space.output_geometry(&output).unwrap_or_default();
         if floating {
             if let Some(w) = self.wm.workspaces.get_mut(&ws) {
@@ -1488,34 +1670,133 @@ impl Hyalo {
         self.wm.dirty_windows = true;
         self.arrange_workspace(ws);
         self.sync_space();
+        if let Some(output) = self.wm.workspaces.get(&ws).map(|w| w.output.clone()) {
+            self.refresh_pointer_focus_on(&output);
+        }
     }
 
     pub fn set_fullscreen(&mut self, id: WindowId, mode: Fullscreen) {
-        let Some(m) = self.wm.get_mut(id) else { return };
+        let Some(m) = self.wm.get(id) else { return };
         if m.fullscreen == mode {
             return;
         }
-        m.fullscreen = mode;
-        let ws = m.workspace;
+        let (ws, mapped) = (m.workspace, m.mapped);
+        let hidden = self.wm.is_hidden(m);
+        // Fullscreen or maximized by keyboard while it is being dragged: its box is no
+        // longer the user's to carry, and the grab would map it after the pointer.
+        if mode != Fullscreen::None && self.wm.grab.is_some_and(|g| g.id == id) {
+            self.cancel_grab();
+        }
+        self.wm.get_mut(id).unwrap().fullscreen = mode;
         self.wm.dirty_windows = true;
-        self.arrange_workspace(ws);
-        self.sync_space();
+        // A background window taking the whole screen (or the usable area) hides the
+        // focused window of its workspace — `sync_space` shows only the fullscreen one —
+        // and the keyboard must not stay on a window nobody can see: what is typed,
+        // passwords included, would go there. So it takes the focus, as `focus_window`
+        // demoting a fullscreen window is the same law from the other side. Only when
+        // the focus would actually be hidden: a video going fullscreen on the other
+        // monitor, or while nothing is focused, does not steal the keyboard. (The
+        // `fullscreen`/`maximize` commands focus the window they name themselves — the
+        // user asked for that window; a client's own request is not that.) A minimized
+        // window asking keeps the state for when it is restored, unfocused — focusing
+        // it would unminimize it behind the user's back.
+        let focus_hidden = self
+            .wm
+            .focused
+            .and_then(|f| self.wm.get(f))
+            .is_some_and(|f| f.id != id && f.workspace == ws);
+        if mode != Fullscreen::None && mapped && !hidden && self.wm.is_visible(ws) && focus_hidden {
+            if self.lock.is_locked() {
+                // Behind the lock screen nothing is rearranged or raised; the
+                // focus is only recorded, so unlock does not land the keyboard
+                // on the window this one now hides.
+                self.wm.focused = Some(id);
+                self.arrange_workspace(ws);
+                self.sync_space();
+            } else {
+                self.focus_window(Some(id));
+            }
+        } else {
+            self.arrange_workspace(ws);
+            self.sync_space();
+        }
+        if let Some(output) = self.wm.workspaces.get(&ws).map(|w| w.output.clone()) {
+            self.refresh_pointer_focus_on(&output);
+        }
     }
 
     // ── Outputs ───────────────────────────────────────────────────────────────────────
 
     /// Outputs came or went: each workspace goes home if it can, or to an output that is
-    /// there; every output shows a workspace.
+    /// there; every output shows a workspace — the one it was showing when it went away,
+    /// if it has just come back (`shown_before`).
     pub fn outputs_changed(&mut self) {
         // Xwayland draws at the largest scale there is now (xwayland.rs).
         self.update_x11_scale();
         let present: Vec<String> = self.space.outputs().map(|o| o.name()).collect();
+        // A drag whose window's output is gone ends: its box was measured against a
+        // screen that is not there any more (wm/grabs.rs).
+        if let Some(g) = self.wm.grab
+            && self
+                .wm
+                .get(g.id)
+                .and_then(|m| self.wm.workspaces.get(&m.workspace))
+                .is_some_and(|w| !present.contains(&w.output))
+        {
+            self.cancel_grab();
+        }
+        // What each output that just went away was showing, remembered for its return.
+        // Forgotten instead, the first home workspace by id claimed the returning output:
+        // on workspace 3, unplug/replug showed workspace 1, with the keyboard still on a
+        // window of 3, now hidden.
+        for (o, ws) in &self.wm.active {
+            if !present.contains(o) && !o.is_empty() {
+                self.wm.shown_before.insert(o.clone(), *ws);
+            }
+        }
+        for (o, ws) in &self.wm.special_shown {
+            if !present.contains(o) && !o.is_empty() {
+                self.wm.special_before.insert(o.clone(), *ws);
+            }
+        }
         self.wm.active.retain(|o, _| present.contains(o));
         self.wm.special_shown.retain(|o, _| present.contains(o));
         let Some(first) = present.first().cloned() else { return };
+        // A returning output claims what it was showing FIRST, before the home-going
+        // below lets some other workspace take the output — unless that workspace is
+        // shown on another output now, where the user has since put it: it stays there,
+        // and the home-going decides. The memory is spent either way once it is back.
+        let mut restored: Vec<i32> = Vec::new();
+        for o in &present {
+            if let Some(ws) = self.wm.shown_before.remove(o)
+                && !self.wm.active.contains_key(o)
+                && !self.wm.active.values().any(|a| *a == ws)
+                && self.wm.workspaces.get(&ws).is_some_and(|w| !w.is_special())
+            {
+                self.wm.workspaces.get_mut(&ws).unwrap().output = o.clone();
+                self.wm.active.insert(o.clone(), ws);
+                restored.push(ws);
+                self.wm.dirty_workspaces = true;
+            }
+            if let Some(ws) = self.wm.special_before.remove(o)
+                && !self.wm.special_shown.contains_key(o)
+                && !self.wm.special_shown.values().any(|a| *a == ws)
+                && self.wm.workspaces.get(&ws).is_some_and(|w| w.is_special())
+            {
+                self.wm.workspaces.get_mut(&ws).unwrap().output = o.clone();
+                self.wm.special_shown.insert(o.clone(), ws);
+                restored.push(ws);
+                self.wm.dirty_workspaces = true;
+            }
+        }
         let ids: Vec<i32> = self.wm.workspaces.keys().copied().collect();
         for id in ids {
+            if restored.contains(&id) {
+                continue;
+            }
             let w = &self.wm.workspaces[&id];
+            // A workspace with no home was made while no output existed: where it lands
+            // first becomes its home, and it is shown there.
             let target = if present.contains(&w.home) {
                 w.home.clone()
             } else if present.contains(&w.output) {
@@ -1523,11 +1804,15 @@ impl Hyalo {
             } else {
                 first.clone()
             };
-            if target != w.output {
-                let back_home = target == w.home;
-                self.wm.workspaces.get_mut(&id).unwrap().output = target.clone();
+            if target != w.output || w.home.is_empty() {
+                let back_home = target == w.home || w.home.is_empty();
+                let w = self.wm.workspaces.get_mut(&id).unwrap();
+                w.output = target.clone();
+                if w.home.is_empty() {
+                    w.home = target.clone();
+                }
                 self.wm.active.retain(|_, a| *a != id);
-                // Home again: shown where it was shown before it left, if nothing better is.
+                // Home again: shown there, if nothing better is.
                 if back_home && !self.wm.workspaces[&id].is_special() && !self.wm.active.contains_key(&target) {
                     self.wm.active.insert(target.clone(), id);
                 }
@@ -1541,6 +1826,54 @@ impl Hyalo {
             self.wm.focused_output = None;
         }
         self.arrange_all();
+        // Windows that opened while no output existed were never placed (`window_mapped`
+        // waits): placed now, or a static window — one that never commits again — would
+        // exist in the model and never be shown. Only ones that have drawn: a window
+        // still waiting for its first buffer is placed by that commit, as always.
+        let waiting: Vec<Window> = self
+            .wm
+            .windows
+            .iter()
+            .filter(|m| !m.mapped && m.window.geometry().size.w > 0 && m.window.geometry().size.h > 0)
+            .filter(|m| {
+                surface_of(&m.window).is_some_and(|s| {
+                    smithay::backend::renderer::utils::with_renderer_surface_state(&s, |st| st.buffer().is_some())
+                        .unwrap_or(false)
+                })
+            })
+            .map(|m| m.window.clone())
+            .collect();
+        for window in waiting {
+            self.window_mapped(&window);
+        }
+        // The keyboard must not be left on a window the hotplug hid: it goes to the last
+        // focused window of what the focused output shows now (or of any shown workspace),
+        // or nowhere.
+        let focus_hidden = self
+            .wm
+            .focused
+            .and_then(|f| self.wm.get(f))
+            .is_some_and(|m| !self.wm.is_visible(m.workspace) || self.wm.is_hidden(m));
+        if focus_hidden {
+            let ws = self
+                .wm
+                .focused_output
+                .as_ref()
+                .and_then(|o| self.wm.active.get(o).copied())
+                .or_else(|| self.wm.active.values().next().copied());
+            let next = ws.and_then(|ws| self.wm.last_focused_on(ws));
+            self.focus_window(next);
+        }
+        if self.wm.focused_output.as_ref().is_none_or(|o| !present.contains(o)) {
+            self.wm.focused_output = self
+                .wm
+                .focused
+                .and_then(|f| self.wm.get(f))
+                .and_then(|m| self.wm.workspaces.get(&m.workspace))
+                .map(|w| w.output.clone())
+                .filter(|o| present.contains(o))
+                .or(Some(first));
+        }
     }
 
     /// The output under the pointer is the one the user is on, when no window says otherwise.

@@ -85,12 +85,17 @@ fn permitted(role: Role, op: Operation, consent: Consent) -> bool {
         ),
         Role::Launcher => matches!(op, EditPins | AppLaunch | AppAcknowledge),
         Role::Session => matches!(op, Configure | Power | NightLight),
+        // Capture too: the shell's overview thumbnails are window capture
+        // (ext-image-copy-capture), and Hyalo gates that global on this same
+        // policy — without it the Rust shell could not see its own thumbnails
+        // unless the user enabled AI screenshots. LegacyShell already had it.
         Role::Shell => matches!(
             op,
             WindowControl
                 | ConfigureDock
                 | CloseWindow
                 | MinimizeTargets
+                | Capture
                 | EditPins
                 | AppIcon
                 | AppLaunch
@@ -243,12 +248,11 @@ impl Peer {
         self.authorize(Operation::ActivateOwnWindow, Consent::default())
     }
     pub fn authorize(&self, op: Operation, consent: Consent) -> Result<(), String> {
-        if matches!(
-            op,
-            Operation::Read | Operation::OpenSurface | Operation::RevokeControl | Operation::Reload
-        ) {
-            return Ok(());
-        }
+        // Even the public operations (Read/OpenSurface/Reload) revalidate the
+        // peer: they disclose window titles, pids and the merged config, so a
+        // dead, exec'd-away or other-uid peer must not keep reading through a
+        // connection it opened while it was someone else. `permitted` still
+        // lets every live same-uid role, External included, read.
         let role = self.identity().map_err(|e| format!("AccessDenied: {e}"))?;
         if permitted(role, op, consent) {
             Ok(())
@@ -309,7 +313,14 @@ pub struct ConsentWatch(Arc<AtomicU8>);
 impl ConsentWatch {
     pub fn start() -> Self {
         let this = Self::default();
-        let bits = this.0.clone();
+        this.start_watching();
+        this
+    }
+    /// Starts the GSettings thread for a watch created earlier with `default()`
+    /// (all-denied until the first snapshot): Hyalo's global filters capture
+    /// clones before it may spawn threads (its S11 env publication comes first).
+    pub fn start_watching(&self) {
+        let bits = self.0.clone();
         std::thread::spawn(move || {
             let ctx = gio::glib::MainContext::new();
             let _ = ctx.with_thread_default(|| {
@@ -329,7 +340,6 @@ impl ConsentWatch {
                 gio::glib::MainLoop::new(Some(&ctx), false).run();
             });
         });
-        this
     }
     pub fn get(&self) -> Consent {
         let b = self.0.load(Ordering::Acquire);
@@ -419,6 +429,10 @@ mod tests {
         assert!(!permitted(Role::Shell, Operation::Configure, no));
         // The dock menu writes the dock's preferences, and nothing else.
         assert!(permitted(Role::Shell, Operation::ConfigureDock, no));
+        // The shell's thumbnails are capture; the launcher gets no such thing.
+        assert!(permitted(Role::Shell, Operation::Capture, no));
+        assert!(!permitted(Role::Launcher, Operation::Capture, no));
+        assert!(!permitted(Role::Settings, Operation::Capture, no));
         assert!(!permitted(Role::Launcher, Operation::ConfigureDock, no));
         assert!(!permitted(Role::External, Operation::ConfigureDock, no));
         let yes = Consent {
@@ -559,5 +573,8 @@ mod tests {
             )
             .is_err()
         );
+        // Reads are public to a live same-uid peer, not to a dead one.
+        assert!(peer.authorize(Operation::Read, Consent::default()).is_err());
+        assert!(peer.authorize(Operation::Reload, Consent::default()).is_err());
     }
 }

@@ -2,4 +2,11 @@
 # Hyalo owns the Rust shell: bar, dock and panels in one process (#1017).
 # No preview key, TS fallback or second dock. systemd starts sessiond first.
 set -eu
+# The unit and the shell binary come from the veltrix side, not this repo; if they
+# were never installed, fail with that sentence in the session log instead of a
+# bare systemctl "unit not found".
+if ! systemctl --user cat veltrix-rust-shell.service >/dev/null 2>&1; then
+    echo "start-shell: veltrix-rust-shell.service is not installed; the shell cannot start." >&2
+    exit 1
+fi
 exec systemctl --user start veltrix-rust-shell.service

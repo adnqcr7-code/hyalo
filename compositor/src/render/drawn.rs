@@ -33,7 +33,7 @@ pub fn region_on_output(rects: &[Rectangle<i32, Logical>], origin: Point<i32, Ph
 
 /// `rects` cut to `within` (output pixels), relative to `within`'s corner: what an element's
 /// damage and draw speak.
-fn local(rects: &[Rectangle<i32, Physical>], within: Rectangle<i32, Physical>) -> Vec<Rectangle<i32, Physical>> {
+pub(super) fn local(rects: &[Rectangle<i32, Physical>], within: Rectangle<i32, Physical>) -> Vec<Rectangle<i32, Physical>> {
     rects
         .iter()
         .filter_map(|r| r.intersection(within))
@@ -45,7 +45,7 @@ fn local(rects: &[Rectangle<i32, Physical>], within: Rectangle<i32, Physical>) -
 }
 
 /// `a` ∩ `b`, every pair.
-fn cut(a: &[Rectangle<i32, Physical>], b: &[Rectangle<i32, Physical>]) -> Vec<Rectangle<i32, Physical>> {
+pub(super) fn cut(a: &[Rectangle<i32, Physical>], b: &[Rectangle<i32, Physical>]) -> Vec<Rectangle<i32, Physical>> {
     a.iter().flat_map(|x| b.iter().filter_map(|y| x.intersection(*y))).collect()
 }
 

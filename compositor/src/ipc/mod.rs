@@ -407,8 +407,45 @@ pub enum Event {
 }
 
 pub fn socket_path(wayland_display: &str) -> std::path::PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
-    std::path::PathBuf::from(runtime).join(format!("veltrix-hyalo.{wayland_display}.sock"))
+    // $XDG_RUNTIME_DIR is 0700 and per-user: the normal home. Without it, NOT a
+    // predictable name directly in /tmp (another local user could squat or connect
+    // to it, #13): a per-uid directory the server creates 0700 and verifies
+    // (`private_socket_dir`), with the socket inside it.
+    match std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).filter(|p| p.is_absolute()) {
+        Some(runtime) => runtime.join(format!("veltrix-hyalo.{wayland_display}.sock")),
+        None => fallback_dir().join(format!("veltrix-hyalo.{wayland_display}.sock")),
+    }
+}
+
+/// Where the socket goes when there is no runtime dir: `/tmp/veltrix-hyalo-<uid>/`.
+fn fallback_dir() -> std::path::PathBuf {
+    // Safety: geteuid cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    std::path::PathBuf::from(format!("/tmp/veltrix-hyalo-{uid}"))
+}
+
+/// Makes the fallback directory safe to bind in, or refuses: it must be a real
+/// directory (not a symlink), owned by us, mode 0700. A pre-planted path belonging
+/// to someone else is never removed or used — IPC simply does not start (#13).
+pub fn private_socket_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    // Safety: geteuid cannot fail.
+    if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not a private directory of ours", dir.display()),
+        ));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// A `SetOutput` request merged onto an output's current configuration.
@@ -435,4 +472,31 @@ pub fn merged_output_config(base: &OutputConfig, req: &Request) -> OutputConfig 
         }
     }
     c
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+
+    #[test]
+    fn the_fallback_dir_is_per_uid_and_made_private() {
+        let dir = std::env::temp_dir().join(format!("hyalo-ipc-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        private_socket_dir(&dir).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // Idempotent for our own directory, and it tightens a loose one of ours.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_socket_dir(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+        // A symlink where the directory should be is refused, never followed.
+        let target = std::env::temp_dir().join(format!("hyalo-ipc-dir-target-{}", std::process::id()));
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+        assert!(private_socket_dir(&dir).is_err());
+        let _ = std::fs::remove_file(&dir);
+        let _ = std::fs::remove_dir_all(&target);
+        assert!(fallback_dir().to_string_lossy().contains(&format!("-{}", unsafe { libc::geteuid() })));
+    }
 }

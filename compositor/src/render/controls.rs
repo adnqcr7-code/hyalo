@@ -175,22 +175,19 @@ pub struct ControlsElement {
     glass_under: bool,
 }
 
-/// The element's id and what it last drew, kept on the window's surface.
+/// The ids and commits for what it has drawn, kept on the window's surface
+/// (render/memo.rs).
 #[derive(Default)]
-struct ControlsMemo(RefCell<Option<(Id, CommitCounter, String)>>);
+struct ControlsMemo(RefCell<super::memo::Memo<String>>);
 
 impl ControlsElement {
     pub fn new(surface: &WlSurface, rect: Rectangle<f64, Physical>, scale: Scale<f64>, controls: Controls, glass_under: bool) -> Self {
-        let key = format!("{rect:?} {controls:?} {glass_under}");
+        // The drawing without its place: size, scale and state. The same
+        // capsule on two outputs is one variant, at two scales two stable
+        // ones (render/memo.rs).
+        let key = format!("{:?} {} {controls:?} {glass_under}", rect.size, scale.x);
         let (id, commit) = with_states(surface, |states| {
-            let memo = states.data_map.get_or_insert(ControlsMemo::default);
-            let mut memo = memo.0.borrow_mut();
-            let entry = memo.get_or_insert_with(|| (Id::new(), CommitCounter::default(), key.clone()));
-            if entry.2 != key {
-                entry.1.increment();
-                entry.2 = key;
-            }
-            (entry.0.clone(), entry.1)
+            states.data_map.get_or_insert(ControlsMemo::default).0.borrow_mut().id_commit(key)
         });
         let geometry = rect.to_i32_up::<i32>();
         Self { id, commit, rect, geometry, scale: scale.x, controls, glass_under }
@@ -217,7 +214,8 @@ impl ControlsElement {
         frame.with_context(|gl| unsafe {
             // Safety: the EGL context outlives this frame, and its user data with it.
             let progs = glass_gl::programs(gl, &*user_data);
-            let p = &progs.controls;
+            let Some(p) = &progs.controls else { return };
+            let p = p.clone();
             let fb = glass_gl::fb_size(gl);
             gl.Enable(ffi::BLEND);
             gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA);
@@ -231,7 +229,7 @@ impl ControlsElement {
             gl.Uniform1f(p.loc(gl, c"px"), self.scale as f32);
             gl.Uniform3f(p.loc(gl, c"glyphs"), glyphs[0], glyphs[1], glyphs[2]);
             gl.Uniform1f(p.loc(gl, c"count"), count);
-            set_geometry(gl, p);
+            set_geometry(gl, &p);
             gl.Uniform1f(p.loc(gl, c"hover"), c.hover.map_or(-1.0, |h| h as f32));
             gl.Uniform1f(p.loc(gl, c"pressed"), if c.pressed { 1.0 } else { 0.0 });
             gl.Uniform1f(p.loc(gl, c"active"), if c.active { 1.0 } else { 0.0 });
@@ -251,10 +249,10 @@ impl ControlsElement {
     }
 }
 
-/// The commit of the controls' own material, kept on the window's surface: it moves when the
-/// material does.
+/// The commits of the controls' own material, kept on the window's surface
+/// (render/memo.rs): one per variant of it, never reused for another.
 #[derive(Default)]
-struct GlassMemo(RefCell<Option<(CommitCounter, String)>>);
+struct GlassMemo(RefCell<super::memo::Memo<String>>);
 
 /// The controls' answer to their backdrop and their washes as they ease (protocols/material.rs
 /// `Presenting`), and the response they were drawn with — kept on the window's surface.
@@ -301,7 +299,11 @@ pub fn glass(
     when: std::time::Instant,
 ) -> (Vec<super::GlassElement>, Option<[f32; 4]>, Option<super::ScrimElement>) {
     use crate::protocols::material::{Current, MaterialState, Shape, StateRegion};
-    let (x, y, w, h) = (rect.loc.x / scale.x, rect.loc.y / scale.y, rect.size.w / scale.x, rect.size.h / scale.y);
+    // The material is described at the origin and placed at the capsule's
+    // corner when drawn: its state then does not carry where on which output
+    // the capsule is, so the presenting and commit memos below are not
+    // flip-flopped by a window straddling two outputs (#32).
+    let (w, h) = (rect.size.w / scale.x, rect.size.h / scale.y);
     // The bar's face: the shell's skin is dark whatever the mode.
     let Some(pane) = super::glass_tokens::pane("control", w.min(h), true, reduce_transparency) else { return (Vec::new(), None, None) };
     let Some(look) = pane.control else { return (Vec::new(), None, None) };
@@ -318,15 +320,15 @@ pub fn glass(
             if !on {
                 wash[3] = 0.0;
             }
-            let cx = x + EDGE + HOVER_R + i as f64 * PITCH;
-            let cy = y + h / 2.0;
+            let cx = EDGE + HOVER_R + i as f64 * PITCH;
+            let cy = h / 2.0;
             StateRegion { id: i as u32, x: cx - HOVER_R, y: cy - HOVER_R, w: 2.0 * HOVER_R, h: 2.0 * HOVER_R, radius: HOVER_R, wash, fade_ms }
         })
         .collect();
     let mut state = MaterialState {
         shapes: vec![Shape {
-            x,
-            y,
+            x: 0.0,
+            y: 0.0,
             w,
             h,
             radius: h / 2.0,
@@ -376,20 +378,14 @@ pub fn glass(
     // Its commit moves when what it shows does: the answers and washes are in the state.
     let key = format!("{state:?}");
     let commit = with_states(surface, |states| {
-        let memo = states.data_map.get_or_insert(GlassMemo::default);
-        let mut memo = memo.0.borrow_mut();
-        let entry = memo.get_or_insert_with(|| (CommitCounter::default(), key.clone()));
-        if entry.1 != key {
-            entry.0.increment();
-            entry.1 = key;
-        }
-        entry.0
+        states.data_map.get_or_insert(GlassMemo::default).0.borrow_mut().commit(key)
     });
     let current = Current { state, commit, ..Default::default() };
     // It reads its window only: past the window's edge the desktop would darken the header it
     // answers to (a capsule 12 px from the top, under a blur that reaches 64).
     let bounds = window.to_i32_round();
-    let elements = super::GlassElement::for_material(surface, super::glass::Whose::Hyalo, &current, (0, 0).into(), scale, output_size)
+    let at = rect.loc;
+    let elements = super::GlassElement::for_material(surface, super::glass::Whose::Hyalo, &current, at, scale, output_size)
         .into_iter()
         .filter_map(|g| g.within(bounds))
         // In flight (into the dock, to another workspace) it keeps the answer it had: what passes
@@ -398,7 +394,7 @@ pub fn glass(
         .collect();
     // Its shadow, as the bar capsule's: drawn apart from the glass, under it (render/scrim.rs),
     // remembered apart from the window's own material's.
-    let scrims = super::scrim::scrims_of(&current.state, (0, 0).into(), scale);
+    let scrims = super::scrim::scrims_of(&current.state, at, scale);
     let shadow = with_states(surface, |states| {
         let memo = states.data_map.get_or_insert(ShadowMemo::default);
         super::ScrimElement::new(&memo.0, scrims, output_size)

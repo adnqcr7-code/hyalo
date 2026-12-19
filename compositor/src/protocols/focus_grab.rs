@@ -3,6 +3,10 @@
 //!
 //! One grab is active at a time. While it is, the keyboard sits on a whitelisted surface; a
 //! press outside the whitelist clears it (`cleared`) and the click goes through as usual.
+//! A grab committed while the session is locked is refused (`cleared` at once): the lock
+//! screen's keyboard is not a panel's to take, and no stale grab survives the unlock. A
+//! whitelisted surface that dies takes its place in the grab with it; when the last one
+//! goes, the keyboard goes back where it was, or to the focused window.
 
 use std::sync::Mutex;
 
@@ -113,6 +117,16 @@ impl Dispatch2<HyprlandFocusGrabV1, Hyalo> for GrabData {
 
 impl Hyalo {
     fn commit_focus_grab(&mut self, grab: &HyprlandFocusGrabV1, surfaces: Vec<WlSurface>) {
+        if self.lock.is_locked() {
+            // Refused, and said so: storing it would leave a stale grab holding the
+            // keyboard after unlock, for a panel that was never shown.
+            if self.focus_grab.as_ref().is_some_and(|a| &a.grab == grab) {
+                self.end_focus_grab(true);
+            } else if grab.is_alive() {
+                grab.cleared();
+            }
+            return;
+        }
         let is_active = self.focus_grab.as_ref().is_some_and(|a| &a.grab == grab);
         if surfaces.is_empty() {
             if is_active {
@@ -144,9 +158,39 @@ impl Hyalo {
             active.grab.cleared();
         }
         let keyboard = self.seat.get_keyboard().unwrap();
-        if keyboard.current_focus().and_then(|f| f.surface()).is_some_and(|f| active.surfaces.contains(&f)) {
+        let current = keyboard.current_focus().and_then(|f| f.surface());
+        if current.as_ref().is_some_and(|f| active.surfaces.contains(f) || !f.is_alive()) {
             let back = active.previous_focus.filter(|s| s.is_alive());
             self.set_keyboard_focus(back, SERIAL_COUNTER.next_serial());
+            // Where it was is gone too (the panel and its window died together): the
+            // keyboard goes to the focused window, not nowhere until a click. While
+            // locked this is the lock surface, or nothing until one arrives.
+            if self.seat.get_keyboard().unwrap().current_focus().and_then(|f| f.surface()).is_none() {
+                self.restore_keyboard_focus();
+            }
+        }
+    }
+
+    /// A surface died (handlers.rs): if the grab whitelisted it, it leaves the whitelist;
+    /// the keyboard moves to a surviving whitelisted surface, or the grab ends and gives
+    /// the keyboard back. A panel that crashes mid-grab must not leave the keyboard dead.
+    pub fn focus_grab_surface_destroyed(&mut self, surface: &WlSurface) {
+        let Some(active) = &mut self.focus_grab else { return };
+        if active.previous_focus.as_ref() == Some(surface) {
+            active.previous_focus = None;
+        }
+        if !active.surfaces.contains(surface) {
+            return;
+        }
+        active.surfaces.retain(|s| s != surface && s.is_alive());
+        if active.surfaces.is_empty() {
+            self.end_focus_grab(true);
+            return;
+        }
+        let keyboard = self.seat.get_keyboard().unwrap();
+        if keyboard.current_focus().and_then(|f| f.surface()).as_ref() == Some(surface) {
+            let next = self.focus_grab.as_ref().unwrap().surfaces[0].clone();
+            self.set_keyboard_focus(Some(next), SERIAL_COUNTER.next_serial());
         }
     }
 
