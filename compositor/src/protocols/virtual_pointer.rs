@@ -157,9 +157,7 @@ impl Dispatch2<ZwlrVirtualPointerV1, Hyalo> for VirtualPointer {
                     return;
                 }
                 let Some(area) = self.area(state) else { return };
-                let fx = x as f64 / x_extent as f64;
-                let fy = y as f64 / y_extent as f64;
-                let local = Point::from((fx * area.size.w as f64, fy * area.size.h as f64));
+                let local = Point::from((absolute(x, x_extent, area.size.w), absolute(y, y_extent, area.size.h)));
                 if let Some(output) = &self.output {
                     state.pointer_moved_on_output(output, local, now);
                 } else {
@@ -252,10 +250,60 @@ impl VirtualPointer {
     }
 }
 
+/// One axis of `motion_absolute`: `value` of `extent`, mapped onto `area` logical px.
+/// Multiply first, then divide. The obvious `(value / extent) * area` rounds twice, and
+/// when the client names the area's own size as the extent — `veltrix-input` passing the
+/// logical size, the common case — the result must be `value` itself but sometimes lands
+/// an ulp below it: 123 of 1920 came back 122.99999999999999, which every consumer that
+/// floors to a pixel (`veltrix-wm cursorpos`) reads as the pixel before (CI #42). The
+/// product of two such integers is exact in f64 and dividing it by the extent it was
+/// scaled by returns `value` exactly; where extent and area differ it is also the more
+/// accurate of the two orders, one rounding instead of two.
+fn absolute(value: u32, extent: u32, area: i32) -> f64 {
+    value as f64 * area as f64 / extent as f64
+}
+
 fn axis_of(axis: WEnum<wl_pointer::Axis>) -> Option<Axis> {
     match axis {
         WEnum::Value(wl_pointer::Axis::VerticalScroll) => Some(Axis::Vertical),
         WEnum::Value(wl_pointer::Axis::HorizontalScroll) => Some(Axis::Horizontal),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::absolute;
+
+    /// The CI #42 landing: 123,77 of a 1920x1080 extent onto a 1920x1080 area read back
+    /// as 122,77 once floored, because (123.0 / 1920.0) * 1920.0 is 122.99999999999999.
+    #[test]
+    fn the_ci42_point_lands_exactly() {
+        assert_eq!(absolute(123, 1920, 1920), 123.0);
+        assert_eq!(absolute(77, 1080, 1080), 77.0);
+    }
+
+    /// A client naming the area's own size as the extent gets its coordinate back
+    /// exactly, at every pixel of the sizes a session actually runs (1080p at scale 1,
+    /// the same at 1.25, a nested 1280x720, 1440p, an ultrawide) — not an ulp under it.
+    #[test]
+    fn naming_the_area_as_the_extent_is_the_identity() {
+        for size in [720, 864, 1080, 1280, 1440, 1536, 1920, 2560, 3440] {
+            for value in 0..=size {
+                assert_eq!(absolute(value, size, size as i32), value as f64, "{value} of {size}");
+            }
+        }
+    }
+
+    /// Extent and area apart: the ends meet, a half is a half, and an extent one pixel
+    /// under the area (a client flooring physical/scale where the logical size ceils)
+    /// overshoots by exactly its share, never undershoots the pixel asked for.
+    #[test]
+    fn a_different_extent_still_maps_the_ends_and_the_middle() {
+        assert_eq!(absolute(0, 1920, 1080), 0.0);
+        assert_eq!(absolute(1920, 1920, 1080), 1080.0);
+        assert_eq!(absolute(960, 1920, 1080), 540.0);
+        assert_eq!(absolute(500, 1000, 1920), 960.0);
+        assert_eq!(absolute(123, 1920, 1921), 123.0640625);
     }
 }
