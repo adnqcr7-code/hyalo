@@ -346,6 +346,32 @@ pub fn overlay(output: &str, regions: &[Rectangle<i32, Physical>]) -> Vec<SolidC
 pub struct Timing {
     pub avg_ms: f64,
     pub max_ms: f64,
+    /// Frame-time percentiles over the window: avg hides the jank a user
+    /// feels; p95/p99 are the smoothness numbers (2026-12-21).
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+}
+
+/// Nearest-rank percentile of `sorted` (ascending), q in 0..=1.
+pub fn percentile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() { return 0.0; }
+    let rank = ((q * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len());
+    sorted[rank - 1]
+}
+
+fn timing_from_ms(ms: &[f64]) -> Option<Timing> {
+    if ms.is_empty() { return None; }
+    let r = |x: f64| (x * 1000.0).round() / 1000.0;
+    let mut sorted = ms.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(Timing {
+        avg_ms: r(ms.iter().sum::<f64>() / ms.len() as f64),
+        max_ms: r(*sorted.last().unwrap()),
+        p50_ms: r(percentile(&sorted, 0.50)),
+        p95_ms: r(percentile(&sorted, 0.95)),
+        p99_ms: r(percentile(&sorted, 0.99)),
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -403,9 +429,11 @@ fn presentation(shown: &VecDeque<Shown>, now: Instant) -> Option<Presentation> {
     Some(Presentation {
         frames: recent.len(),
         build_to_shown,
-        error: Timing {
-            avg_ms: r3(errors.iter().sum::<f64>() / errors.len() as f64),
-            max_ms: r3(errors.iter().fold(0.0, |m, e| e.abs().max(m))),
+        error: {
+            let abs: Vec<f64> = errors.iter().map(|e| e.abs()).collect();
+            let mut t = timing_from_ms(&abs).unwrap();
+            t.avg_ms = r3(errors.iter().sum::<f64>() / errors.len() as f64);
+            t
         },
         late: recent.iter().filter(|s| s.late).count(),
     })
@@ -413,11 +441,33 @@ fn presentation(shown: &VecDeque<Shown>, now: Instant) -> Option<Presentation> {
 
 fn timing(v: impl Iterator<Item = Duration>) -> Option<Timing> {
     let ms: Vec<f64> = v.map(|d| d.as_secs_f64() * 1000.0).collect();
-    if ms.is_empty() {
-        return None;
+    timing_from_ms(&ms)
+}
+
+#[cfg(test)]
+mod percentile_tests {
+    use super::{percentile, timing_from_ms};
+
+    #[test]
+    fn percentiles_nearest_rank() {
+        let v: Vec<f64> = (1..=100).map(|i| i as f64).collect();
+        assert_eq!(percentile(&v, 0.50), 50.0);
+        assert_eq!(percentile(&v, 0.95), 95.0);
+        assert_eq!(percentile(&v, 0.99), 99.0);
+        assert_eq!(percentile(&[], 0.95), 0.0);
+        assert_eq!(percentile(&[7.0], 0.99), 7.0);
     }
-    let r = |x: f64| (x * 1000.0).round() / 1000.0;
-    Some(Timing { avg_ms: r(ms.iter().sum::<f64>() / ms.len() as f64), max_ms: r(ms.iter().cloned().fold(0.0, f64::max)) })
+
+    #[test]
+    fn timing_carries_percentiles() {
+        let mut ms = vec![8.0; 95];
+        ms.extend([40.0; 5]);
+        let t = timing_from_ms(&ms).unwrap();
+        assert_eq!(t.p50_ms, 8.0);
+        assert_eq!(t.p99_ms, 40.0);
+        assert_eq!(t.max_ms, 40.0);
+        assert!(timing_from_ms(&[]).is_none());
+    }
 }
 
 pub fn snapshot() -> Stats {

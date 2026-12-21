@@ -869,7 +869,7 @@ mod policy_tests {
         assert!(authorize(&Request::ReloadConfig, Ok(&peer), Consent::default()).is_ok());
         let req = Request::Do { command: "pseudo".into() };
         assert!(authorize(&req, Ok(&peer), Consent::default()).is_err());
-        assert!(authorize(&req, Ok(&peer), Consent { control: true, ..Consent::default() }).is_ok());
+        assert!(authorize(&req, Ok(&peer), Consent { use_: true, control: true, ..Consent::default() }).is_ok());
         assert!(authorize(&req, Ok(&peer), Consent::default()).is_err(), "revocation is read per request");
         // The line cap: a complete line at the cap passes, one byte more with no
         // newline drops the client instead of buffering without limit.

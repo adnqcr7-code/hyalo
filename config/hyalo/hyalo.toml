@@ -38,7 +38,7 @@ autostart = [
 # How windows are laid out — the Hyprland session's numbers, so the bar's ends line up with
 # the windows the same way in both sessions.
 [layout]
-tiling = "dwindle"   # the only tiling layout for now (#682)
+tiling = "dwindle"   # "dwindle" or "master" (master-stack, half/half for two apps)
 gaps_in = 2          # each side, so 4 between two windows
 gaps_out = 4         # = the bar's margin (ui/shell/surfaces/bar/capsule.ts BAR_MARGIN)
 border = 1

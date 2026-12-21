@@ -5,10 +5,11 @@
 //! minimized windows are not the layout's business: the window manager takes a window out of
 //! the layout when it stops being tiled (or is minimized) and puts it back when it is tiled
 //! again (or restored). A tiled window that goes fullscreen or maximized KEEPS its tile under
-//! that state, so leaving it lands back in the layout it never left. Dwindle is the only
-//! layout today (the owner's call, #682); the trait is how others join it.
+//! that state, so leaving it lands back in the layout it never left. Dwindle is the default
+//! layout (the owner's call, #682); master-stack joined it 2026-12-21.
 
 pub mod dwindle;
+pub mod master;
 
 use smithay::utils::{Logical, Point, Rectangle};
 
@@ -52,11 +53,12 @@ pub trait Layout: std::fmt::Debug {
 pub fn new(name: &str) -> Option<Box<dyn Layout>> {
     match name {
         "dwindle" => Some(Box::new(dwindle::Dwindle::default())),
+        "master" => Some(Box::new(master::Master::default())),
         _ => None,
     }
 }
 
-pub const NAMES: &[&str] = &["dwindle"];
+pub const NAMES: &[&str] = &["dwindle", "master"];
 
 /// Grows a window by (dx, dy) whichever way it can: its right/bottom edge if that moves, its
 /// left/top edge otherwise. What the keyboard resize does to a tiled window.
@@ -84,5 +86,11 @@ pub fn inset_inner_edges(inner: Rect, outer: Rect, gap: i32) -> Rect {
     r.loc.y += top;
     r.size.w = (r.size.w - left - right).max(1);
     r.size.h = (r.size.h - top - bottom).max(1);
+    // Never escape the outer rect: a gap larger than the tile pushed its
+    // origin off-screen (gaps_in=200, or a <=2px tile at the bottom edge).
+    r.loc.x = r.loc.x.min(ox2 - 1).max(outer.loc.x);
+    r.loc.y = r.loc.y.min(oy2 - 1).max(outer.loc.y);
+    r.size.w = r.size.w.min(ox2 - r.loc.x).max(1);
+    r.size.h = r.size.h.min(oy2 - r.loc.y).max(1);
     r
 }

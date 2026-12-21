@@ -468,7 +468,7 @@ pub struct RuleMatch {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LayoutConfig {
-    /// The tiling layout of every workspace (`wm/layout/`): `dwindle`.
+    /// The tiling layout of every workspace (`wm/layout/`): `dwindle` or `master`.
     pub tiling: String,
     /// Between a window and its neighbour, each (so twice this between two windows).
     pub gaps_in: i32,

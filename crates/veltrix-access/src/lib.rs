@@ -56,6 +56,9 @@ enum Role {
 
 #[derive(Clone, Copy, Default)]
 pub struct Consent {
+    /// Perception ("see other apps"). External control requires use AND
+    /// control (2026-12-21 red-team: control alone granted Spawn).
+    pub use_: bool,
     pub control: bool,
     pub config: bool,
     pub capture: bool,
@@ -65,6 +68,7 @@ impl Consent {
     pub fn from_settings(s: &gio::Settings, schema: &gio::SettingsSchema) -> Self {
         let get = |k| schema.has_key(k) && s.boolean(k);
         Self {
+            use_: get("allow-computer-use"),
             control: get("allow-computer-control"),
             config: get("allow-config-write"),
             capture: get("allow-screenshot"),
@@ -120,13 +124,35 @@ fn permitted(role: Role, op: Operation, consent: Consent) -> bool {
     if op == EndSession {
         return false;
     }
-    own || consent.control
+    if own {
+        return true;
+    }
+    // External callers: exhaustive table, no fallthrough. Spawn (arbitrary
+    // command), Power, Outputs, AppLaunch, NightLight and EndSession are
+    // NEVER granted by computer-use consent — that label does not mean
+    // "run anything". Everything else needs perception AND control, plus
+    // its specific gate.
+    if role == Role::External {
+        if !(consent.use_ && consent.control) {
+            return false;
+        }
+        return match op {
+            WindowControl | MinimizeTargets => true,
+            Configure | ConfigureDock | EditPins | AppIcon | AppAutostart
+            | AppAcknowledge => consent.config,
+            Capture => consent.capture,
+            CloseWindow => consent.close,
+            _ => false,
+        };
+    }
+    consent.control
         && match op {
             Configure | ConfigureDock | EditPins | AppIcon | AppAutostart | AppAcknowledge => {
                 consent.config
             }
             Capture => consent.capture,
             CloseWindow => consent.close,
+            Spawn | Power | Outputs | AppLaunch | NightLight => false,
             _ => true,
         }
 }
@@ -298,7 +324,7 @@ fn installed(path: &Path, running: &File) -> io::Result<bool> {
 fn publish(settings: &gio::Settings, schema: &gio::SettingsSchema, bits: &AtomicU8) {
     let c = Consent::from_settings(settings, schema);
     bits.store(
-        u8::from(c.control)
+        u8::from(c.control) | u8::from(c.use_) << 4
             | u8::from(c.config) << 1
             | u8::from(c.capture) << 2
             | u8::from(c.close) << 3,
@@ -348,6 +374,7 @@ impl ConsentWatch {
             config: b & 2 != 0,
             capture: b & 4 != 0,
             close: b & 8 != 0,
+            use_: b & 16 != 0,
         }
     }
 }
@@ -373,10 +400,11 @@ mod tests {
         assert!(!permitted(Role::Launcher, Operation::AppAutostart, no));
         assert!(!permitted(Role::Session, Operation::AppLaunch, no));
         assert!(!permitted(Role::External, Operation::AppLaunch, no));
-        assert!(permitted(
+        assert!(!permitted(
             Role::External,
             Operation::AppLaunch,
             Consent {
+                use_: true,
                 control: true,
                 ..no
             }
@@ -411,6 +439,7 @@ mod tests {
                 Role::External,
                 op,
                 Consent {
+                    use_: true,
                     control: true,
                     config: true,
                     ..no
@@ -436,13 +465,16 @@ mod tests {
         assert!(!permitted(Role::Launcher, Operation::ConfigureDock, no));
         assert!(!permitted(Role::External, Operation::ConfigureDock, no));
         let yes = Consent {
+            use_: true,
             control: true,
             config: true,
             capture: true,
             close: true,
         };
         assert!(permitted(Role::External, Operation::WindowControl, yes));
-        assert!(permitted(Role::External, Operation::Spawn, yes));
+        assert!(!permitted(Role::External, Operation::Spawn, yes));
+        // Perception revoked = control authority gone, even if control stays on.
+        assert!(!permitted(Role::External, Operation::WindowControl, Consent { use_: false, ..yes }));
         assert!(!permitted(Role::External, Operation::EndSession, yes));
         assert!(!permitted(Role::Shell, Operation::EndSession, yes));
         assert!(!permitted(
@@ -545,6 +577,7 @@ mod tests {
             peer.authorize(
                 Operation::WindowControl,
                 Consent {
+                    use_: true,
                     control: true,
                     ..Consent::default()
                 }
@@ -575,6 +608,9 @@ mod tests {
         );
         // Reads are public to a live same-uid peer, not to a dead one.
         assert!(peer.authorize(Operation::Read, Consent::default()).is_err());
-        assert!(peer.authorize(Operation::Reload, Consent::default()).is_err());
+        assert!(
+            peer.authorize(Operation::Reload, Consent::default())
+                .is_err()
+        );
     }
 }
