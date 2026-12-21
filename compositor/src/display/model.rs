@@ -309,10 +309,15 @@ pub struct AutoChoice {
 /// The auto scale for a mode on a panel of the given physical size.
 ///
 /// With a plausible EDID size the scale follows real DPI: floor to the quarter
-/// step of `dpi / 96` (96 DPI is the 1.0 reference; down, never up — the
-/// density alone must ask for the larger size), clamped to 1.0..=3.0. That
-/// keeps a readable logical size: 27" 4K lands at 1.5 (2560x1440 logical),
-/// 32" 4K at 1.25, 24" 1080p and a 55" 4K TV at 1.0. Very large panels are
+/// step of `dpi / reference` (down, never up — the density alone must ask for
+/// the larger size), clamped to 1.0..=3.0. The reference is 96 DPI for
+/// external panels but 140 for internal ones: a laptop panel is viewed closer
+/// and its native logical size is the size its owner bought — at 96 a plain
+/// 14" 1080p laptop (157 DPI) auto-scaled to 1.5, a 1280x720 desktop that
+/// "doesn't fit" (2.3 regression, owner-reported). At 140 internal 13-15.6"
+/// 1080p lands at 1.0, 14" 2880x1800 at 1.5, 15.6" 4K at 2.0; external
+/// numbers are unchanged: 27" 4K at 1.5 (2560x1440 logical), 32" 4K at 1.25,
+/// 24" 1080p and a 55" 4K TV at 1.0. Very large panels are
 /// viewed from across the room, so the scale is capped by diagonal (a lying
 /// EDID on a TV must not produce a 3.0 living-room desktop).
 ///
@@ -355,8 +360,9 @@ pub fn auto_scale(
         if agree(dpi_x, dpi_y) && agree(aspect_mm, aspect_px) {
             let dpi = (dpi_x + dpi_y) / 2.0;
             if dpi.is_finite() && (40.0..=400.0).contains(&dpi) {
+                let reference_dpi = if internal { 140.0 } else { 96.0 };
                 // The epsilon keeps an exact step (192 dpi = 2.0) from flooring below.
-                let mut scale = ((dpi / 96.0 * 4.0 + 1e-9).floor() / 4.0).clamp(1.0, 3.0);
+                let mut scale = ((dpi / reference_dpi * 4.0 + 1e-9).floor() / 4.0).clamp(1.0, 3.0);
                 let diagonal_mm = f64::from(physical_width_mm).hypot(f64::from(physical_height_mm));
                 let cap = if diagonal_mm >= 1300.0 {
                     1.25
@@ -375,12 +381,12 @@ pub fn auto_scale(
     }
     let longest = mode_width.max(mode_height);
     let scale = if internal {
-        if longest >= 2880 {
+        if longest >= 3840 {
             2.0
-        } else if longest >= 2560 {
+        } else if longest >= 2880 {
             1.75
-        } else if longest >= 1920 {
-            1.25
+        } else if longest >= 2560 {
+            1.5
         } else {
             1.0
         }
@@ -1242,9 +1248,9 @@ pub(super) mod tests {
         layout.mirror_groups = vec![vec!["a".into(), "b".into()]];
         layout.outputs[1].scale = 1.25;
         layout.outputs[1].transform = "90".into();
-        // a is internal 1080p with no EDID size: auto scale 1.25, so its
-        // logical width is 1536 and c touches it there.
-        layout.outputs[2].x = 1536;
+        // a is internal 1080p with no EDID size: auto scale 1.0, so its
+        // logical width is 1920 and c touches it there.
+        layout.outputs[2].x = 1920;
         let l = validate(layout.clone(), &outputs).unwrap();
         assert_eq!(l.outputs[1].mode, "1024x768@60000");
         assert_eq!((l.outputs[1].x, l.outputs[1].y), (0, 0));
@@ -1382,29 +1388,34 @@ pub(super) mod tests {
     }
     #[test]
     fn dpi_scale_rounds_down_to_the_quarter_step() {
-        // (panel, width px, height px, width mm, height mm, scale)
-        for (name, w, h, mm_w, mm_h, want) in [
-            ("24in 1080p", 1920, 1080, 531, 299, 1.0),
-            ("27in 1440p", 2560, 1440, 600, 338, 1.0),
-            ("32in 4K", 3840, 2160, 708, 398, 1.25),
-            ("27in 4K", 3840, 2160, 597, 336, 1.5),
-            ("27in 5K", 5120, 2880, 597, 336, 2.25),
-            ("14in 1080p laptop", 1920, 1080, 310, 174, 1.5),
-            ("14in 2880x1800 laptop", 2880, 1800, 302, 189, 2.5),
-            ("34in ultrawide", 3440, 1440, 797, 334, 1.0),
-            ("55in 4K TV", 3840, 2160, 1218, 685, 1.0),
-            ("65in 4K TV", 3840, 2160, 1439, 809, 1.0),
-            ("43in 1080p TV", 1920, 1080, 952, 535, 1.0),
-            ("192 dpi class", 2880, 1800, 381, 238, 2.0),
+        // (panel, width px, height px, width mm, height mm, internal, scale)
+        for (name, w, h, mm_w, mm_h, internal, want) in [
+            ("24in 1080p", 1920, 1080, 531, 299, false, 1.0),
+            ("27in 1440p", 2560, 1440, 600, 338, false, 1.0),
+            ("32in 4K", 3840, 2160, 708, 398, false, 1.25),
+            ("27in 4K", 3840, 2160, 597, 336, false, 1.5),
+            ("27in 5K", 5120, 2880, 597, 336, false, 2.25),
+            // Internal panels use the 140 DPI reference: plain laptop 1080p
+            // is 1.0 (the 2.3 auto scale of 1.5 was owner-reported too big).
+            ("13.3in 1080p laptop", 1920, 1080, 294, 165, true, 1.0),
+            ("14in 1080p laptop", 1920, 1080, 310, 174, true, 1.0),
+            ("15.6in 1080p laptop", 1920, 1080, 345, 194, true, 1.0),
+            ("14in 2880x1800 laptop", 2880, 1800, 302, 189, true, 1.5),
+            ("15.6in 4K laptop", 3840, 2160, 345, 194, true, 2.0),
+            ("34in ultrawide", 3440, 1440, 797, 334, false, 1.0),
+            ("55in 4K TV", 3840, 2160, 1218, 685, false, 1.0),
+            ("65in 4K TV", 3840, 2160, 1439, 809, false, 1.0),
+            ("43in 1080p TV", 1920, 1080, 952, 535, false, 1.0),
+            ("192 dpi class", 2880, 1800, 381, 238, false, 2.0),
         ] {
-            let mut outputs = vec![output("a", false, w, h)];
+            let mut outputs = vec![output("a", internal, w, h)];
             outputs[0].physical_width_mm = mm_w;
             outputs[0].physical_height_mm = mm_h;
             assert_eq!(default_layout(&outputs).outputs[0].scale, want, "{name}");
         }
     }
     fn panel(id: &str, connector: &str, w: i32, h: i32, mm_w: i32, mm_h: i32) -> Output {
-        let mut o = output(id, false, w, h);
+        let mut o = output(id, internal(connector), w, h);
         o.connector = connector.into();
         o.physical_width_mm = mm_w;
         o.physical_height_mm = mm_h;
@@ -1468,6 +1479,28 @@ pub(super) mod tests {
         user.insert("DP-1".into(), Choice { scale: Some(1.0), ..choice() });
         let (layout, _) = resolve(&outputs, None, &BTreeMap::new(), &BTreeMap::new(), &user, &BTreeMap::new());
         assert_eq!(layout.outputs[0].scale, 1.0);
+    }
+    #[test]
+    fn saved_laptop_scale_beats_auto_and_untouched_laptop_is_one() {
+        // 14in 1080p internal panel: untouched auto is 1.0 (2.3.2 fix; the
+        // 96-DPI reference gave 1.5 and the desktop did not fit).
+        let outputs = vec![panel("a", "eDP-1", 1920, 1080, 310, 174)];
+        let (layout, sources) = resolve(&outputs, None, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(layout.outputs[0].scale, 1.0);
+        assert_eq!(sources["a"]["scale"], "auto");
+        // A saved Settings scale always wins over auto, either direction.
+        for want in [1.25, 1.5] {
+            let mut settings = BTreeMap::new();
+            settings.insert("eDP-1".into(), Choice { scale: Some(want), ..choice() });
+            let (layout, sources) = resolve(&outputs, None, &BTreeMap::new(), &settings, &BTreeMap::new(), &BTreeMap::new());
+            assert_eq!(layout.outputs[0].scale, want);
+            assert_eq!(sources["a"]["scale"], "settings");
+        }
+        // No-EDID internal fallback follows the same reference.
+        assert_eq!(auto_scale(1920, 1080, 0, 0, true).0, 1.0);
+        assert_eq!(auto_scale(2560, 1600, 0, 0, true).0, 1.5);
+        assert_eq!(auto_scale(2880, 1800, 0, 0, true).0, 1.75);
+        assert_eq!(auto_scale(3840, 2160, 0, 0, true).0, 2.0);
     }
     #[test]
     fn shipped_defaults_do_not_block_auto_except_the_virtual_cap() {
