@@ -514,8 +514,10 @@ fn advertised_mode(o: &Output, want: (i32, i32, Option<i32>)) -> Option<&Mode> {
 /// the whole layout. Mirror groups and primary come from the profile only.
 /// The layout as it was before a topology change, by stable identity.
 /// Seeding from it means plugging in a second display does not rearrange
-/// the first: its position/enabled/primary stand, the new display is
-/// auto-placed beside it. Only used when no profile matches the new set.
+/// the first: its whole in-force setting (mode/scale/transform/vrr as well
+/// as position/enabled/primary) stands, the new display is auto-placed
+/// beside it. Explicit tiers above the seed still win per field. Only used
+/// when no profile matches the new set.
 #[derive(Debug, Default, Clone)]
 pub struct Seed {
     pub settings: BTreeMap<String, Setting>,
@@ -573,6 +575,32 @@ pub fn resolve_seeded(
             explicit_position.insert(s.id.clone());
             src.insert("enabled".into(), "previous");
             src.insert("position".into(), "previous");
+            // The rest of the in-force setting stands too: seeding only
+            // position let auto re-decide scale/mode on hotplug, so plugging
+            // in a display could resize the existing one (and every position
+            // computed from its logical size). This was invisible while the
+            // auto scale happened to equal the in-force one; the internal
+            // 140-DPI reference (2.3.2) exposed it. Tiers below still
+            // overwrite per field, so an explicit choice always wins.
+            if o.modes.iter().any(|m| m.id == prev.mode) {
+                s.mode = prev.mode.clone();
+                src.insert("mode".into(), "previous");
+            }
+            if prev.scale.is_finite() && (0.25..=4.0).contains(&prev.scale) {
+                s.scale = prev.scale;
+                src.insert("scale".into(), "previous");
+            }
+            if matches!(
+                prev.transform.as_str(),
+                "normal" | "90" | "180" | "270" | "flipped" | "flipped-90" | "flipped-180" | "flipped-270"
+            ) {
+                s.transform = prev.transform.clone();
+                src.insert("transform".into(), "previous");
+            }
+            if matches!(prev.vrr.as_str(), "off" | "on" | "fullscreen") {
+                s.vrr = prev.vrr.clone();
+                src.insert("vrr".into(), "previous");
+            }
         }
         // Shipped values are defaults, not user choices: they may fill fields
         // auto does not decide (enabled/transform/vrr/position), but auto mode
@@ -1733,6 +1761,10 @@ pub(super) mod tests {
         let a = layout.outputs.iter().find(|s| s.id == "a").unwrap();
         let b = layout.outputs.iter().find(|s| s.id == "b").unwrap();
         assert_eq!(a.x, 3840, "existing display kept its place");
+        // Auto would now pick scale 1.0 for this panel (140-DPI internal
+        // reference); the in-force 1.5 must stand or hotplug resizes it.
+        assert_eq!(a.scale, 1.5, "existing display kept its scale");
+        assert_eq!(a.mode, "1920x1080@60000", "existing display kept its mode");
         assert_eq!(b.x, 3840 + 1280, "new display placed beside it");
         assert_eq!(layout.primary, "a");
         assert!(validate(layout, &outputs).is_ok());
